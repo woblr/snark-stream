@@ -84,3 +84,22 @@ where
     let cs_mid: ConstraintSystemMid<_> = cs.into();
     ProvingKey::read(reader, format, cs_mid.into())
 }
+
+/// [`pk_read`], but moving the extended cosets, the bulk of the key, straight to
+/// scratch files in `dir`. The proofs it makes are the same.
+pub fn pk_read_spilled<C: SerdeCurveAffine, R: io::Read, ConcreteCircuit: Circuit<C::Scalar>>(
+    reader: &mut R,
+    format: SerdeFormat,
+    k: u32,
+    circuit: &ConcreteCircuit,
+    compress_selectors: bool,
+    dir: &std::path::Path,
+) -> io::Result<ProvingKey<C>>
+where
+    C::Scalar: SerdePrimeField + FromUniformBytes<64>,
+{
+    let (_, _, cs) = compile_circuit(k, circuit, compress_selectors)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let cs_mid: ConstraintSystemMid<_> = cs.into();
+    ProvingKey::read_spilled(reader, format, cs_mid.into(), dir)
+}

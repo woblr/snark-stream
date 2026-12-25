@@ -177,6 +177,7 @@ where
         fixed_cosets,
         permutation: permutation_pk,
         ev,
+        spilled: None,
     })
 }
 /// A map of whole queries used in the circuit

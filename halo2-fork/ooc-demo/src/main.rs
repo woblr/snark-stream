@@ -3,6 +3,7 @@
 //!   gen   <k> <dir>            trusted setup + keygen; write pk + SRS files to <dir>
 //!   prove stock  <k> <dir>     prove with the SRS loaded into RAM (stock halo2)
 //!   prove stream <k> <dir>     prove with the SRS streamed from disk
+//!   prove disk   <k> <dir>     as `stream`, with the proving key's cosets on disk too
 //!
 //! Run `prove stock` and `prove stream` as separate processes (so the one-time
 //! setup's transient SRS-in-RAM does not pollute the prover's peak-RSS), then
@@ -622,17 +623,22 @@ fn read_meta(dir: &str) -> (u32, G2Affine, G2Affine) {
     (k, g2, s_g2)
 }
 
-fn load_pk(dir: &str, k: u32) -> ProvingKey<G1Affine> {
+fn load_pk(dir: &str, k: u32, spill: bool) -> ProvingKey<G1Affine> {
     let circ = circuit(k);
     let mut r = BufReader::new(std::fs::File::open(pk_path(dir)).unwrap());
-    pk_read::<G1Affine, _, MyCircuit<Fr>>(&mut r, SerdeFormat::RawBytes, k, &circ, true)
+    let format = SerdeFormat::RawBytes;
+    if spill {
+        return pk_read_spilled(&mut r, format, k, &circ, true, Path::new(dir))
+            .expect("pk_read_spilled");
+    }
+    pk_read::<G1Affine, _, MyCircuit<Fr>>(&mut r, format, k, &circ, true)
         .expect("pk_read")
 }
 
 fn prove(mode: &str, dir: &str) {
     let (k, g2, s_g2) = read_meta(dir);
     let n = 1usize << k;
-    let pk = load_pk(dir, k);
+    let pk = load_pk(dir, k, mode == "disk");
 
     let params = match mode {
         "stock" => {
@@ -641,12 +647,12 @@ fn prove(mode: &str, dir: &str) {
             let g_lagrange = halo2_stream::msm::read_bases::<G1Affine>(&gl_path(dir), n).unwrap();
             ParamsKZG::<Bn256>::from_raw_srs(k, g, g_lagrange, g2, s_g2)
         }
-        "stream" => {
+        "stream" | "disk" => {
             // B side: bases stay on disk, streamed in commit/commit_lagrange.
             ParamsKZG::<Bn256>::streaming_params(k, g2, s_g2, g_path(dir), gl_path(dir), BLOCK)
         }
         _ => {
-            eprintln!("mode must be stock|stream");
+            eprintln!("mode must be stock|stream|disk");
             return;
         }
     };
@@ -677,7 +683,10 @@ fn prove(mode: &str, dir: &str) {
         SingleStrategy<_>,
     >(&verifier_params, pk.get_vk(), &[vec![]], &mut vr);
 
-    let fp: String = proof.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    // Both ends: the first commitment, and the final opening, which depends on
+    // everything before it through the transcript.
+    let hex = |b: &[u8]| -> String { b.iter().map(|b| format!("{b:02x}")).collect() };
+    let fp = format!("{}..{}", hex(&proof[..8]), hex(&proof[proof.len() - 8..]));
     println!(
         "{mode:<6} k=2^{k}  time={elapsed:.2}s  peakRSS={} MB  verify={}  proofLen={}  proof={fp}",
         rss_mb(),
@@ -699,7 +708,21 @@ fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
     let params = ParamsKZG::<Bn256>::setup(k, &mut rng);
     let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(vec![]);
     let pk;
-    if kind == "mul" {
+    let mut instances = vec![vec![]];
+    if kind == "multi" {
+        // Two circuit instances in one proof: the quotient folds across both.
+        let circ = MyCircuit {
+            a: Value::known(Fr::from(7)),
+            k,
+        };
+        let vk = keygen_vk(&params, &circ).expect("keygen_vk");
+        pk = keygen_pk(&params, vk, &circ).expect("keygen_pk");
+        instances.push(vec![]);
+        create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
+            &params, &pk, &[circ.clone(), circ], &instances, test_rng(), &mut transcript,
+        )
+        .expect("create_proof");
+    } else if kind == "mul" {
         let circ = MulGate { k };
         let vk = keygen_vk(&params, &circ).expect("keygen_vk");
         pk = keygen_pk(&params, vk, &circ).expect("keygen_pk");
@@ -756,7 +779,7 @@ fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
         _,
         _,
         SingleStrategy<_>,
-    >(&verifier_params, pk.get_vk(), &[vec![]], &mut vr);
+    >(&verifier_params, pk.get_vk(), &instances, &mut vr);
     (ok, fp)
 }
 
@@ -945,6 +968,6 @@ fn main() {
             >(&verifier_params, pk.get_vk(), &[vec![]], &mut vr);
             println!("selftest k=2^{k}  verify={}", if ok { "OK" } else { "FAIL" });
         }
-        _ => eprintln!("usage: gen <k> <dir> | prove <stock|stream> <dir>"),
+        _ => eprintln!("usage: gen <k> <dir> | prove <stock|stream|disk> <dir>"),
     }
 }

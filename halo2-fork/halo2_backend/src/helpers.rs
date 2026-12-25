@@ -106,13 +106,26 @@ pub(crate) fn read_polynomial_vec<R: io::Read, F: SerdePrimeField, B>(
     reader: &mut R,
     format: SerdeFormat,
 ) -> io::Result<Vec<Polynomial<F, B>>> {
+    let mut polys = vec![];
+    for_each_polynomial(reader, format, |poly| {
+        polys.push(poly);
+        Ok(())
+    })?;
+    Ok(polys)
+}
+
+/// Reads a vector of polynomials from buffer, handing them over one at a time
+pub(crate) fn for_each_polynomial<R: io::Read, F: SerdePrimeField, B>(
+    reader: &mut R,
+    format: SerdeFormat,
+    mut f: impl FnMut(Polynomial<F, B>) -> io::Result<()>,
+) -> io::Result<()> {
     let mut len = [0u8; 4];
     reader.read_exact(&mut len)?;
-    let len = u32::from_be_bytes(len);
-
-    (0..len)
-        .map(|_| Polynomial::<F, B>::read(reader, format))
-        .collect::<io::Result<Vec<_>>>()
+    for _ in 0..u32::from_be_bytes(len) {
+        f(Polynomial::read(reader, format)?)?;
+    }
+    Ok(())
 }
 
 /// Writes a slice of polynomials to buffer

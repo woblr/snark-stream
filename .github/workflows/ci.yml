@@ -53,21 +53,21 @@ jobs:
         with:
           workspaces: halo2-fork
       - run: cargo build --release --locked -p ooc-demo
-      - name: Streaming the SRS leaves the proof unchanged
+      - name: Streaming the SRS and proving key leaves the proof unchanged
         run: |
           set -euo pipefail
           bin=target/release/ooc-demo
           dir=$(mktemp -d)
           $bin gen 14 "$dir"
-          for mode in stock stream; do $bin prove $mode "$dir"; done | tee out.txt
-          test "$(grep -c 'verify=OK' out.txt)" -eq 2
+          for mode in stock stream disk; do $bin prove $mode "$dir"; done | tee out.txt
+          test "$(grep -c 'verify=OK' out.txt)" -eq 3
           test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
       - name: Out-of-core quotient matches in-core
         run: |
           set -euo pipefail
           export SS_OOC_DIR=$(mktemp -d)
           for cmd in provecheck provedisk; do
-            for circuit in perm mul lookup shuffle; do
+            for circuit in perm mul lookup shuffle multi; do
               for tile in 4 4096; do
                 SS_OOC_TILE=$tile target/release/ooc-demo $cmd 8 $circuit | tee out.txt
                 grep -q 'verify=OK' out.txt
