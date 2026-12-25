@@ -152,7 +152,8 @@ all of them to scratch files; `ProvingKey::read_spilled` (`pk_read_spilled` in
 `evaluate_h_ooc_disk` on its own, with tiles evaluated in parallel. Such a key cannot be
 serialized, and the in-core evaluators refuse it.
 
-Two changes apply to every key. SHPLONK and GWC accumulate each linear combination in
+Three changes apply to every key. Witness and fixed cells are stored as one field
+element, and two only in columns that hold fractions, instead of as `Assigned` values. SHPLONK and GWC accumulate each linear combination in
 place rather than cloning all the opened polynomials first, and the quotient is split
 into its pieces without a second full copy. `provespill <k> <circuit>` proves a circuit
 with the key in RAM and on disk and checks that the proofs are the same.
@@ -162,8 +163,8 @@ proofs identical and verified:
 
 | k | stock | stream | disk |
 |---|------:|-------:|-----:|
-| 2^20 | 2746 MB, 24 s | 2645 MB, 34 s | **533 MB**, 36 s |
-| 2^21 | 5461 MB, 50 s | 5230 MB, 72 s | **1062 MB**, 76 s |
+| 2^20 | 2747 MB, 22 s | 2643 MB, 31 s | **405 MB**, 34 s |
+| 2^21 | 5460 MB, 71 s | 5232 MB, 107 s | **752 MB**, 111 s |
 
 ## Upstream zcash/halo2 (IPA)
 

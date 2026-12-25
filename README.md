@@ -117,15 +117,16 @@ at a time once it is tiled (next section). The rest, the fixed and permutation c
 themselves, is needed a column at a time. `ProvingKey::read_spilled` sends all of it
 straight from the key file to scratch files. The opening matters as much: stock SHPLONK
 clones every polynomial it opens before combining them, so here it adds them up in place
-instead, reading the ones on disk in chunks. On the same circuit, on GitHub's 4-core
+instead, reading the ones on disk in chunks. And a witness cell now takes one field
+element rather than a 72-byte fraction plus a copy of its denominator. On the same circuit, on GitHub's 4-core
 runners:
 
 | k | all in RAM | SRS on disk | SRS + proving key on disk | proof |
 |---|-----------:|------------:|--------------------------:|-------|
-| 2^20 | 2746 MB | 2645 MB | **533 MB** | identical, all verify |
-| 2^21 | 5461 MB | 5230 MB | **1062 MB** | identical, all verify |
+| 2^20 | 2747 MB | 2643 MB | **405 MB** | identical, all verify |
+| 2^21 | 5460 MB | 5232 MB | **752 MB** | identical, all verify |
 
-That is a fifth of the RAM for the whole prover, for about 1.5× the time, nearly all of
+That is about a seventh of the RAM for the whole prover, for about 1.5× the time, nearly all of
 it spent re-reading the SRS. What is left is still `O(2^k)`: the witness and the quotient
 polynomial itself, so the prover is much smaller but not yet bounded. Details and reproduction in
 [`halo2-stream/integration`](halo2-stream/integration).
