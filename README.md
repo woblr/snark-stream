@@ -50,20 +50,20 @@ A streaming Pippenger MSM over BN254, verified bit-for-bit against arkworks'
 
 | MSM size | budget | in-core peak RSS | out-of-core peak RSS | same point? |
 |----------|-------:|-----------------:|---------------------:|:-----------:|
-| 2^22 | 256 MB | 1038 MB → **OOM-killed** | **99 MB** | ✓ (fp `3d1d…a249`) |
-| 2^26 | 512 MB | 11586 MB → **OOM-killed** | **120 MB** | ✓ (fp `d6a3…b982`) |
+| 2^22 | 256 MB | 1038 MB → **OOM-killed** | **45 MB** | ✓ (fp `a1a1…15d0`) |
+| 2^26 | 512 MB | 15106 MB → **OOM-killed** | **46 MB** | ✓ (fp `1a7b…2379`) |
 
 ![Memory comparison: OOM-killed in-core vs 120 MB out-of-core streaming, identical commitment fingerprint](docs/memory-comparison.jpg)
 
-A **67-million-point MSM over ~4 GB of bases, computed in 120 MB** — the same
+A **67-million-point MSM over ~4 GB of bases, computed in 46 MB** — the same
 group element the in-core prover would have produced, verified by running the
 in-core path without a cgroup and matching the fingerprint. The resident set
 tracks the bucket array, not `N`.
 
-These figures predate signed digits, which halved the bucket array, so current
-builds sit lower. On an 8-core Apple Silicon laptop (no cgroup, full-width random
-scalars), the 2^22 streamed MSM went from a 134 MB to an 80 MB peak with the same
-result.
+The table is from GitHub's 4-core `ubuntu-latest` runners; reproduce it with
+`scripts/memory-budget.sh 26 512M` or the *Memory budget* workflow. CI repeats the
+2^22 case under 128 MB on every pull request. The recordings and the chart show an
+earlier version, which needed 120 MB at 2^26.
 
 The bucket fill is parallelized across windows (each window owns a disjoint slice
 of the bucket array, so no locks and the result stays bit-identical). It scales to
@@ -79,8 +79,8 @@ against the powers-of-tau SRS. arkworks' `KZG10::commit` with no hiding term *is
 that MSM. So streaming the SRS gives a streaming commitment with nothing new to
 invent, and `commit_ooc` is checked bit-for-bit against arkworks' own
 `KZG10::commit` (real trusted setup, degrees 1…255, chunk-wrapping). The 2^26 demo
-above is exactly this: commit to a degree-2^26 polynomial whose SRS does not fit,
-in 120 MB.
+above is exactly this: commit to a degree-2^26 polynomial whose SRS does not fit
+in the budget.
 
 ## Into a deployed prover: Halo2
 
