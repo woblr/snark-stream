@@ -156,11 +156,15 @@ out-of-core from the start gets to keep small.
 The prover described above still kept its proving key and witness in RAM. Both have since
 moved to disk, along with the quotient itself, and that does move the process peak:
 
-| k | everything in RAM | everything on disk |
-|---|------------------:|-------------------:|
-| 2²⁰ | 2746 MB, 31 s | 153 MB, 33 s |
-| 2²¹ | 5459 MB, 66 s | 242 MB, 69 s |
-| 2²² | 10914 MB, 81 s | 455 MB, 95 s |
+| k | everything in RAM | everything on disk | same, under a limit |
+|---|------------------:|-------------------:|--------------------:|
+| 2²⁰ | 2746 MB, 23 s | 153 MB, 27 s | 256 MB: 34 s |
+| 2²¹ | 5458 MB, 74 s | 240 MB, 81 s | 384 MB: 88 s |
+| 2²² | 10912 MB, 114 s | 455 MB, 143 s | 768 MB: 180 s |
+
+The last column earned its place. The first version had the low RSS and still died under
+a memory cgroup, using 4 MB: unwritten scratch pages count against the limit too, and
+they piled up faster than the disk took them. RSS alone doesn't tell you what fits.
 
 The proofs are still byte-for-byte those of stock Halo2. What remains grows with the
 circuit: the witness, while the circuit is assigning it.

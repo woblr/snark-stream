@@ -126,16 +126,22 @@ as soon as they are committed. So a proof that takes 5.4 GB now fits in 512 MB:
 
 On the same circuit, on GitHub's 4-core runners:
 
-![Bar chart of peak RAM for a whole Halo2 proof: 2,746 MB against 153 MB at 2^20 rows, 5,459 MB against 242 MB at 2^21, 10,914 MB against 455 MB at 2^22](docs/prover-memory.svg)
+![Bar chart of peak RAM for a whole Halo2 proof: 2,746 MB against 153 MB at 2^20 rows, 5,458 MB against 240 MB at 2^21, 10,912 MB against 455 MB at 2^22](docs/prover-memory.svg)
 
-| k | all in RAM | SRS on disk | everything on disk | proof |
-|---|-----------:|------------:|-------------------:|-------|
-| 2^20 | 2746 MB, 31 s | 2647 MB, 30 s | **153 MB**, 33 s | identical, all verify |
-| 2^21 | 5459 MB, 66 s | 5230 MB, 65 s | **242 MB**, 69 s | identical, all verify |
-| 2^22 | 10914 MB, 81 s | 10400 MB, 78 s | **455 MB**, 95 s | identical, all verify |
+| k | all in RAM | SRS on disk | everything on disk | same, under a limit | proof |
+|---|-----------:|------------:|-------------------:|--------------------:|-------|
+| 2^20 | 2746 MB, 23 s | 2646 MB, 21 s | **153 MB**, 27 s | 256 MB: 34 s | identical, all verify |
+| 2^21 | 5458 MB, 74 s | 5227 MB, 72 s | **240 MB**, 81 s | 384 MB: 88 s | identical, all verify |
+| 2^22 | 10912 MB, 114 s | 10403 MB, 115 s | **455 MB**, 143 s | 768 MB: 180 s | identical, all verify |
 
-That is about 1/20 of the RAM for the whole prover, for 4 to 17% more time in these single
-runs. The peak is now the witness while the circuit assigns it: this
+That is about 1/20 of the RAM for the whole prover, for 10 to 25% more time in these single
+runs. RSS leaves out the page cache of the scratch files, which a memory limit counts, so
+the last runs repeat the proof under a cgroup with swap off. It fits, taking 20 to 60%
+longer than stock does with all the RAM it wants: scratch data is written out as it is
+produced, since unwritten pages cannot be reclaimed and would get the prover killed. CI
+proves `2^18` rows under 128 MB on every pull request.
+
+The peak is now the witness while the circuit assigns it: this
 circuit's three advice columns, plus the layouter's bookkeeping. The later phases hold at
 most 3.5 columns here (a lookup or shuffle also loads the ones its expressions query). A
 column is still `O(2^k)`, so the prover is far smaller but not bounded. Details and reproduction in

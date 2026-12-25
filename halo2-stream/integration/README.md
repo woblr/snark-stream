@@ -174,11 +174,17 @@ RAM and on disk and checks that the proofs are the same.
 Peak RSS and proving time on GitHub's 4-core runners (*Memory budget* workflow), all
 proofs identical and verified:
 
-| k | stock | stream | disk |
-|---|------:|-------:|-----:|
-| 2^20 | 2746 MB, 31 s | 2647 MB, 30 s | **153 MB**, 33 s |
-| 2^21 | 5459 MB, 66 s | 5230 MB, 65 s | **242 MB**, 69 s |
-| 2^22 | 10914 MB, 81 s | 10400 MB, 78 s | **455 MB**, 95 s |
+| k | stock | stream | disk | disk, under a limit |
+|---|------:|-------:|-----:|--------------------:|
+| 2^20 | 2746 MB, 23 s | 2646 MB, 21 s | **153 MB**, 27 s | 256 MB: 34 s |
+| 2^21 | 5458 MB, 74 s | 5227 MB, 72 s | **240 MB**, 81 s | 384 MB: 88 s |
+| 2^22 | 10912 MB, 114 s | 10403 MB, 115 s | **455 MB**, 143 s | 768 MB: 180 s |
+
+The last column is `prove disk` under a cgroup (`MemoryMax`, swap off), which unlike RSS
+counts the page cache of the scratch files. Reclaiming it is free once it is clean, so
+`write_back_at` starts writing every chunk out at once and waits for each file's previous
+few megabytes. Before that, copying the key to scratch files filled the limit with dirty
+pages, and the prover was OOM-killed at 4 MB of RSS.
 
 ## Upstream zcash/halo2 (IPA)
 

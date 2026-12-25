@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 330" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
 <title id="t">Peak RAM of a whole Halo2 proof</title>
-<desc id="d">2²⁰ rows: 2,746 MB in RAM, 153 MB on disk; 2²¹ rows: 5,459 MB in RAM, 242 MB on disk; 2²² rows: 10,914 MB in RAM, 455 MB on disk</desc>
+<desc id="d">2²⁰ rows: 2,746 MB in RAM, 153 MB on disk; 2²¹ rows: 5,458 MB in RAM, 240 MB on disk; 2²² rows: 10,912 MB in RAM, 455 MB on disk</desc>
 <rect width="880" height="330" rx="8" fill="#ffffff"/>
 <text x="24" y="36" font-size="18" font-weight="600" fill="#191919">Peak RAM of a whole Halo2 proof</text>
 <text x="24" y="58" font-size="13" fill="#666666">Same circuit, byte-identical proofs, on GitHub’s 4-core runners</text>
@@ -10,10 +10,10 @@
 <path d="M110 112h159.5q4 0 4 4v12q0 4 -4 4H110z" fill="#f47230"/><text x="281.5" y="127" font-size="14" fill="#191919">2,746 MB</text>
 <path d="M110 134h5.1q4 0 4 4v12q0 4 -4 4H110z" fill="#257de0"/><text x="127.1" y="149" font-size="14" fill="#191919">153 MB</text>
 <text x="96" y="208" font-size="14" text-anchor="end" fill="#191919">2²¹ rows</text>
-<path d="M110 182h321.1q4 0 4 4v12q0 4 -4 4H110z" fill="#f47230"/><text x="443.1" y="197" font-size="14" fill="#191919">5,459 MB</text>
-<path d="M110 204h10.4q4 0 4 4v12q0 4 -4 4H110z" fill="#257de0"/><text x="132.4" y="219" font-size="14" fill="#191919">242 MB</text>
+<path d="M110 182h321.1q4 0 4 4v12q0 4 -4 4H110z" fill="#f47230"/><text x="443.1" y="197" font-size="14" fill="#191919">5,458 MB</text>
+<path d="M110 204h10.4q4 0 4 4v12q0 4 -4 4H110z" fill="#257de0"/><text x="132.4" y="219" font-size="14" fill="#191919">240 MB</text>
 <text x="96" y="278" font-size="14" text-anchor="end" fill="#191919">2²² rows</text>
-<path d="M110 252h646.0q4 0 4 4v12q0 4 -4 4H110z" fill="#f47230"/><text x="768.0" y="267" font-size="14" fill="#191919">10,914 MB</text>
+<path d="M110 252h646.0q4 0 4 4v12q0 4 -4 4H110z" fill="#f47230"/><text x="768.0" y="267" font-size="14" fill="#191919">10,912 MB</text>
 <path d="M110 274h23.1q4 0 4 4v12q0 4 -4 4H110z" fill="#257de0"/><text x="145.1" y="289" font-size="14" fill="#191919">455 MB</text>
 <path d="M110 104V302" stroke="#c2c2c2"/>
 </svg>
