@@ -77,7 +77,9 @@ fn scalar_path(dir: &Path) -> PathBuf {
 }
 
 // Stream-write the files so generation itself stays O(1) in memory: bases are
-// g, 2g, 3g, ... (distinct valid points, one addition each); scalars are 1, 2, 3, ...
+// g, 2g, 3g, ... (distinct valid points, one addition each); scalars come from a
+// fixed linear generator mod r, so they are full width like a real witness's and
+// every window has work to do, yet identical on every run.
 // Points are normalized a chunk at a time, sharing one field inversion per chunk.
 fn gen(n: usize, dir: &Path) -> Result<(), Box<dyn Error>> {
     const CHUNK: usize = 1 << 12;
@@ -86,14 +88,17 @@ fn gen(n: usize, dir: &Path) -> Result<(), Box<dyn Error>> {
     let mut bw = BufWriter::new(File::create(base_path(dir))?);
     let mut sw = BufWriter::new(File::create(scalar_path(dir))?);
     let mut chunk = Vec::with_capacity(CHUNK);
+    let mut scalar = Fr::from(1u64);
+    let (mul, inc) = (-Fr::from(6364136223846793005u64), Fr::from(12345u64));
     let mut done = 0;
     while done < n {
         let this = CHUNK.min(n - done);
         chunk.clear();
-        for i in done..done + this {
+        for _ in 0..this {
             chunk.push(acc);
             acc += g;
-            Fr::from(i as u64 + 1).serialize_uncompressed(&mut sw)?;
+            scalar = scalar * mul + inc;
+            scalar.serialize_uncompressed(&mut sw)?;
         }
         for p in G1Projective::normalize_batch(&chunk) {
             p.serialize_uncompressed(&mut bw)?;
