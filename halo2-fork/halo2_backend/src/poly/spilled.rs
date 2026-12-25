@@ -8,6 +8,7 @@ use group::ff::PrimeField;
 
 use super::{Coeff, Polynomial};
 use crate::arithmetic::{eval_polynomial, parallelize};
+use crate::helpers::{SerdeFormat, SerdePrimeField};
 
 /// The values of a polynomial, in any basis, in a scratch file as canonical
 /// `PrimeField::to_repr` records. Field-generic, so it works at the generic prover
@@ -36,6 +37,37 @@ impl SpilledPoly {
         let poly = Self::zeroed::<F>(dir, vals.len())?;
         poly.write_at(0, vals)?;
         Ok(poly)
+    }
+
+    /// Read a polynomial as [`Polynomial::read`] does, a chunk at a time.
+    pub(crate) fn read<R: std::io::Read, F: SerdePrimeField>(
+        reader: &mut R,
+        format: SerdeFormat,
+        dir: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        let mut size = [0u8; 4];
+        reader.read_exact(&mut size)?;
+        let poly = Self::zeroed::<F>(dir, u32::from_be_bytes(size) as usize)?;
+        for start in (0..poly.size).step_by(Self::CHUNK) {
+            let chunk = (start..poly.size.min(start + Self::CHUNK))
+                .map(|_| F::read(reader, format))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            poly.write_at(start, &chunk)?;
+        }
+        Ok(poly)
+    }
+
+    /// Read polynomials as [`crate::helpers::read_polynomial_vec`] does.
+    pub(crate) fn read_vec<R: std::io::Read, F: SerdePrimeField>(
+        reader: &mut R,
+        format: SerdeFormat,
+        dir: &std::path::Path,
+    ) -> std::io::Result<Vec<Self>> {
+        let mut len = [0u8; 4];
+        reader.read_exact(&mut len)?;
+        (0..u32::from_be_bytes(len))
+            .map(|_| Self::read::<R, F>(reader, format, dir))
+            .collect()
     }
 
     pub(crate) fn write_at<F: PrimeField>(&self, start: usize, vals: &[F]) -> std::io::Result<()> {
@@ -235,6 +267,32 @@ mod tests {
             assert_eq!(a, b);
             assert_eq!(a[0], start[0] + x * poly[0]);
             assert_eq!(a[n..], start[n..]);
+        }
+    }
+
+    #[test]
+    fn reads_what_polynomials_write() {
+        let polys: Vec<_> = [0, 1, SpilledPoly::CHUNK + 1]
+            .map(|n| Polynomial::<Fr, Coeff> {
+                values: (0..n).map(|_| Fr::random(OsRng)).collect(),
+                _marker: PhantomData,
+            })
+            .into();
+        for format in [SerdeFormat::Processed, SerdeFormat::RawBytes] {
+            let mut bytes = vec![];
+            crate::helpers::write_polynomial_slice(&polys, &mut bytes, format).unwrap();
+            let read = |bytes: &mut &[u8]| {
+                SpilledPoly::read_vec::<_, Fr>(bytes, format, &std::env::temp_dir())
+            };
+            let mut rest = &bytes[..];
+            let files = read(&mut rest).unwrap();
+            assert!(rest.is_empty());
+            assert_eq!(files.len(), polys.len());
+            for (file, poly) in files.iter().zip(&polys) {
+                let column = Column::<Fr, Coeff>::Spilled(file);
+                assert_eq!(column.load().unwrap().values, poly.values);
+            }
+            assert!(read(&mut &bytes[..bytes.len() - 1]).is_err());
         }
     }
 

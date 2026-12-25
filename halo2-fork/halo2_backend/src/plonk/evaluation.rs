@@ -46,39 +46,15 @@ fn ss_rss_mb() -> u64 {
 pub(in crate::plonk) struct SpilledKey {
     /// Where these, and the quotient's own scratch files, live.
     pub(in crate::plonk) dir: std::path::PathBuf,
-    l0: SpilledPoly,
-    l_last: SpilledPoly,
-    l_active_row: SpilledPoly,
+    pub(in crate::plonk) l0: SpilledPoly,
+    pub(in crate::plonk) l_last: SpilledPoly,
+    pub(in crate::plonk) l_active_row: SpilledPoly,
     pub(in crate::plonk) fixed_values: Vec<SpilledPoly>,
     pub(in crate::plonk) fixed_polys: Vec<SpilledPoly>,
     pub(in crate::plonk) fixed_cosets: Vec<SpilledPoly>,
     pub(in crate::plonk) permutations: Vec<SpilledPoly>,
     pub(in crate::plonk) permutation_polys: Vec<SpilledPoly>,
     pub(in crate::plonk) permutation_cosets: Vec<SpilledPoly>,
-}
-
-impl SpilledKey {
-    /// Start with the three Lagrange selectors; the columns are pushed one at a time,
-    /// so a key can be read from a file without ever being resident.
-    pub(in crate::plonk) fn new<F: PrimeField>(
-        dir: &std::path::Path,
-        l0: &Polynomial<F, ExtendedLagrangeCoeff>,
-        l_last: &Polynomial<F, ExtendedLagrangeCoeff>,
-        l_active_row: &Polynomial<F, ExtendedLagrangeCoeff>,
-    ) -> std::io::Result<Self> {
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            l0: SpilledPoly::create(dir, l0)?,
-            l_last: SpilledPoly::create(dir, l_last)?,
-            l_active_row: SpilledPoly::create(dir, l_active_row)?,
-            fixed_values: vec![],
-            fixed_polys: vec![],
-            fixed_cosets: vec![],
-            permutations: vec![],
-            permutation_polys: vec![],
-            permutation_cosets: vec![],
-        })
-    }
 }
 
 /// Value used in [`Calculation`]

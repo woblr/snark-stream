@@ -84,7 +84,8 @@ jobs:
             target/release/ooc-demo provespill 10 $circuit | tee out.txt
             grep -q 'match=OK' out.txt
           done
-      - run: cargo test --release --locked -p halo2_backend --lib
+      - run: cargo test --release --locked -p halo2_backend -p halo2_frontend --lib
+      - run: cargo test --release --locked -p halo2_proofs --tests
       - name: Provers can share a scratch directory
         run: |
           set -euo pipefail
