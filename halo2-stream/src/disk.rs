@@ -13,13 +13,12 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use halo2curves::bn256::Fr;
-use halo2curves::serde::SerdeObject;
 
-const FR_SZ: usize = 32;
+pub use crate::records::scratch_file;
+use crate::records::{read_at, write_at, FR_SZ};
 
 /// An extended coset of `size` `Fr` records on disk (raw 32-byte records). Windows
 /// are read on demand; the struct itself holds only the file handle and the length.
@@ -29,44 +28,40 @@ pub struct DiskCoset {
 }
 
 impl DiskCoset {
-    /// Write `vals` to `path` as raw records and keep it open for reading.
+    /// Write `vals` to `path` as raw records and keep it open for reading. Fails
+    /// with `InvalidInput` if `vals` is empty (a coset has no empty domain).
     pub fn create(path: &Path, vals: &[Fr]) -> io::Result<Self> {
+        let size = non_empty(vals.len())?;
         let f = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(path)?;
-        let mut buf = vec![0u8; vals.len() * FR_SZ];
-        for (e, c) in vals.iter().zip(buf.chunks_exact_mut(FR_SZ)) {
-            c.copy_from_slice(&e.to_raw_bytes());
-        }
-        f.write_all_at(&buf, 0)?;
-        Ok(Self {
-            f,
-            size: vals.len(),
-        })
+        write_at(&f, 0, vals)?;
+        Ok(Self { f, size })
     }
 
     /// Open an existing coset file of `size` records (e.g. a `coeff_to_extended_ooc`
-    /// output).
+    /// output). Fails with `InvalidInput` if `size` is zero, and with `InvalidData`
+    /// if the file is not exactly that long: a wrong `size` would wrap rotations at
+    /// the wrong row and read plausible but incorrect values.
     pub fn open(path: &Path, size: usize) -> io::Result<Self> {
-        let f = OpenOptions::new().read(true).open(path)?;
+        let size = non_empty(size)?;
+        let f = File::open(path)?;
+        let len = f.metadata()?.len();
+        if u128::from(len) != size as u128 * FR_SZ as u128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {len} bytes is not {size} records", path.display()),
+            ));
+        }
         Ok(Self { f, size })
     }
 
     /// Number of records.
     pub fn size(&self) -> usize {
         self.size
-    }
-
-    fn read_contig(&self, off: usize, count: usize) -> io::Result<Vec<Fr>> {
-        let mut buf = vec![0u8; count * FR_SZ];
-        self.f.read_exact_at(&mut buf, (off * FR_SZ) as u64)?;
-        Ok(buf
-            .chunks_exact(FR_SZ)
-            .map(Fr::from_raw_bytes_unchecked)
-            .collect())
     }
 
     /// The window `[start - halo, start - halo + wl)` taken mod `size` — exactly the
@@ -81,7 +76,7 @@ impl DiskCoset {
         let mut remaining = wl;
         while remaining > 0 {
             let run = remaining.min(self.size - cur);
-            out.extend(self.read_contig(cur, run)?);
+            out.extend(read_at(&self.f, cur, run)?);
             remaining -= run;
             cur += run;
             if cur == self.size {
@@ -90,6 +85,16 @@ impl DiskCoset {
         }
         Ok(out)
     }
+}
+
+fn non_empty(size: usize) -> io::Result<usize> {
+    if size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a coset needs at least one record",
+        ));
+    }
+    Ok(size)
 }
 
 #[cfg(test)]
@@ -115,7 +120,8 @@ mod tests {
         for &(size, rot_scale, max_rot) in &[(64usize, 4i32, 3usize), (96, 2, 3), (256, 8, 5)] {
             let spec = TileSpec::new(size, rot_scale, max_rot);
             let coset = sample(size);
-            let path = Path::new(&dir).join(format!("hs_disk_test_{size}.bin"));
+            let path =
+                Path::new(&dir).join(format!("hs_disk_test_{}_{size}.bin", std::process::id()));
             let disk = DiskCoset::create(&path, &coset).unwrap();
             assert_eq!(disk.size(), size);
 
@@ -132,5 +138,23 @@ mod tests {
             }
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    #[test]
+    fn open_checks_length() {
+        let path = std::env::temp_dir().join(format!("hs_disk_len_{}.bin", std::process::id()));
+        let vals = sample(8);
+        DiskCoset::create(&path, &vals).unwrap();
+        assert_eq!(
+            DiskCoset::open(&path, 8).unwrap().window(0, 0, 8).unwrap(),
+            vals
+        );
+        for size in [7, 9] {
+            let e = DiskCoset::open(&path, size).err().unwrap();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(DiskCoset::open(&path, 0).is_err());
+        assert!(DiskCoset::create(&path, &[]).is_err());
+        std::fs::remove_file(&path).ok();
     }
 }

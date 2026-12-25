@@ -40,7 +40,8 @@ impl TileSpec {
     /// halo2's rotated index into the full extended coset.
     #[inline]
     pub fn rotation_idx(&self, idx: usize, rot: i32) -> usize {
-        (idx as i32 + rot * self.rot_scale).rem_euclid(self.size as i32) as usize
+        let shift = i64::from(rot) * i64::from(self.rot_scale);
+        (idx as i64 + shift).rem_euclid(self.size as i64) as usize
     }
 
     /// Number of records a tile of `len` rows needs resident: `len + 2·halo`.
@@ -65,7 +66,12 @@ impl TileSpec {
     /// `|rot · rot_scale| <= halo`.
     #[inline]
     pub fn local(&self, i: usize, rot: i32) -> usize {
-        (self.halo as i32 + i as i32 + rot * self.rot_scale) as usize
+        let shift = i64::from(rot) * i64::from(self.rot_scale);
+        debug_assert!(
+            shift.unsigned_abs() <= self.halo as u64,
+            "rotation outside halo"
+        );
+        (self.halo as i64 + i as i64 + shift) as usize
     }
 }
 
@@ -116,14 +122,30 @@ mod tests {
                     let len = tile.min(size - s);
                     let win = spec.window(&coset, s, len);
                     for i in 0..len {
-                        tiled[s + i] = rotations.iter().zip(&coef).fold(Fr::ZERO, |acc, (&rot, &c)| {
-                            acc + c * win[spec.local(i, rot)]
-                        });
+                        tiled[s + i] = rotations
+                            .iter()
+                            .zip(&coef)
+                            .fold(Fr::ZERO, |acc, (&rot, &c)| {
+                                acc + c * win[spec.local(i, rot)]
+                            });
                     }
                     s += len;
                 }
-                assert_eq!(direct, tiled, "size={size} rot_scale={rot_scale} tile={tile}");
+                assert_eq!(
+                    direct, tiled,
+                    "size={size} rot_scale={rot_scale} tile={tile}"
+                );
             }
         }
+    }
+
+    // Domains of 2^31 rows and up used to overflow the i32 index arithmetic.
+    #[test]
+    fn rotation_idx_past_i32() {
+        let size = 1usize << 32;
+        let spec = TileSpec::new(size, 4, 1);
+        assert_eq!(spec.rotation_idx(size - 1, 1), 3);
+        assert_eq!(spec.rotation_idx(0, -1), size - 4);
+        assert_eq!(spec.local(1 << 31, 1), (1 << 31) + 8);
     }
 }

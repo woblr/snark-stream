@@ -12,19 +12,16 @@
 //! so the four-step output is *bit-for-bit* `best_fft(_, omega, log_n)` — the exact
 //! thing halo2's `EvaluationDomain` produces. Verified in the tests.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use halo2curves::bn256::Fr;
 use halo2curves::fft::best_fft;
 use halo2curves::group::ff::Field;
-use halo2curves::serde::SerdeObject;
 use rayon::prelude::*;
 
-/// Serialized width of one `Fr` record on disk (halo2curves raw layout).
-const FR_SZ: usize = 32;
+use crate::records::{read_at, scratch_file, write_at, write_mapped_at, FR_SZ};
 
 /// Split `n = 2^k` into `n1·n2 = 2^k1 · 2^(k-k1)` with the exponents as balanced
 /// as possible (the `O(sqrt N)` working set).
@@ -95,51 +92,33 @@ pub fn four_step(x: &[Fr], omega: Fr, log_n: usize) -> Vec<Fr> {
 // batch, independent of N. Bit-for-bit identical to `best_fft` (it is the in-core
 // four-step with the same sub-transforms, only the memory schedule differs).
 
-fn scratch(path: &Path, len: usize) -> io::Result<std::fs::File> {
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+/// A scratch matrix of `len` zero records.
+fn zeroed_scratch(dir: &Path, len: usize) -> io::Result<File> {
+    let f = scratch_file(dir)?;
     f.set_len((len * FR_SZ) as u64)?;
     Ok(f)
+}
+
+fn check_block(block: usize) -> io::Result<()> {
+    if block == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "block must be at least 1",
+        ));
+    }
+    Ok(())
 }
 
 /// Read `len` `Fr` records back from a file (e.g. the [`coeff_to_extended_ooc`]
 /// output) into RAM — for verification against the in-core oracle.
 pub fn read_to_vec(path: &Path, len: usize) -> io::Result<Vec<Fr>> {
-    let f = OpenOptions::new().read(true).open(path)?;
-    read_elems_at(&f, 0, len)
-}
-
-fn read_elems_at(f: &std::fs::File, elem_off: usize, count: usize) -> io::Result<Vec<Fr>> {
-    let mut buf = vec![0u8; count * FR_SZ];
-    f.read_exact_at(&mut buf, (elem_off * FR_SZ) as u64)?;
-    Ok(buf
-        .chunks_exact(FR_SZ)
-        .map(Fr::from_raw_bytes_unchecked)
-        .collect())
-}
-
-fn write_elems_at(f: &std::fs::File, elem_off: usize, elems: &[Fr]) -> io::Result<()> {
-    let mut buf = vec![0u8; elems.len() * FR_SZ];
-    for (e, c) in elems.iter().zip(buf.chunks_exact_mut(FR_SZ)) {
-        c.copy_from_slice(&e.to_raw_bytes());
-    }
-    f.write_all_at(&buf, (elem_off * FR_SZ) as u64)
+    read_at(&File::open(path)?, 0, len)
 }
 
 /// Out-of-core transpose of a `rows × cols` matrix (row-major `Fr` records) into
 /// a `cols × rows` matrix in `dst`, moving `block × block` tiles so the resident
 /// set is `O(block²)`.
-fn transpose(
-    src: &std::fs::File,
-    dst: &std::fs::File,
-    rows: usize,
-    cols: usize,
-    block: usize,
-) -> io::Result<()> {
+fn transpose(src: &File, dst: &File, rows: usize, cols: usize, block: usize) -> io::Result<()> {
     let mut i0 = 0;
     while i0 < rows {
         let bi = block.min(rows - i0);
@@ -149,7 +128,7 @@ fn transpose(
             // Read a bi × bj tile from src.
             let mut tile = vec![Fr::ZERO; bi * bj];
             for i in 0..bi {
-                let row = read_elems_at(src, (i0 + i) * cols + j0, bj)?;
+                let row = read_at(src, (i0 + i) * cols + j0, bj)?;
                 tile[i * bj..(i + 1) * bj].copy_from_slice(&row);
             }
             // Write the transposed tile (bj × bi) to dst (cols × rows).
@@ -158,7 +137,7 @@ fn transpose(
                 for i in 0..bi {
                     colbuf[i] = tile[i * bj + j];
                 }
-                write_elems_at(dst, (j0 + j) * rows + i0, &colbuf)?;
+                write_at(dst, (j0 + j) * rows + i0, &colbuf)?;
             }
             j0 += bj;
         }
@@ -172,7 +151,7 @@ fn transpose(
 /// by `twiddle^{row·col}`. Rows are independent, so a bounded batch is read and
 /// transformed across cores; the resident set is the batch, not `num_rows`.
 fn fft_rows(
-    f: &std::fs::File,
+    f: &File,
     num_rows: usize,
     row_len: usize,
     log_row_len: u32,
@@ -183,7 +162,7 @@ fn fft_rows(
     let mut r0 = 0;
     while r0 < num_rows {
         let rb = batch.min(num_rows - r0);
-        let mut rows = read_elems_at(f, r0 * row_len, rb * row_len)?;
+        let mut rows = read_at(f, r0 * row_len, rb * row_len)?;
         rows.par_chunks_mut(row_len)
             .enumerate()
             .for_each(|(i, row)| {
@@ -198,7 +177,7 @@ fn fft_rows(
                     }
                 }
             });
-        write_elems_at(f, r0 * row_len, &rows)?;
+        write_at(f, r0 * row_len, &rows)?;
         r0 += rb;
     }
     Ok(())
@@ -208,9 +187,9 @@ fn fft_rows(
 /// `P[k2][k1]` (n2 × n1) row-major layout. Leaves the result in `a`, in final
 /// `y[j2 + n2·j1]` (n1 × n2) row-major = natural order.
 fn four_step_files(
-    a: &std::fs::File,
-    b: &std::fs::File,
-    c: &std::fs::File,
+    a: &File,
+    b: &File,
+    c: &File,
     omega: Fr,
     log_n: usize,
     block: usize,
@@ -230,24 +209,24 @@ fn four_step_files(
 /// Out-of-core forward FFT, holding roughly `block²` + one row batch resident.
 /// `dir` is where the scratch matrix files live — point it at fast storage.
 /// Bit-for-bit identical to `best_fft(input, omega, log_n)`.
-pub fn four_step_ooc(input: &[Fr], omega: Fr, log_n: usize, dir: &Path, block: usize) -> io::Result<Vec<Fr>> {
+pub fn four_step_ooc(
+    input: &[Fr],
+    omega: Fr,
+    log_n: usize,
+    dir: &Path,
+    block: usize,
+) -> io::Result<Vec<Fr>> {
     let n = input.len();
     assert_eq!(n, 1 << log_n);
-    let pid = std::process::id();
-    let p = |s: &str| dir.join(format!("hs_fft_{pid}_{s}.bin"));
-    let (pa, pb, pc) = (p("a"), p("b"), p("c"));
-    let a = scratch(&pa, n)?;
-    let b = scratch(&pb, n)?;
-    let c = scratch(&pc, n)?;
+    check_block(block)?;
+    let a = zeroed_scratch(dir, n)?;
+    let b = zeroed_scratch(dir, n)?;
+    let c = zeroed_scratch(dir, n)?;
 
     // input x[k1 + n1·k2] is already P[k2][k1] (n2 × n1) row-major — write as-is.
-    write_elems_at(&a, 0, input)?;
+    write_at(&a, 0, input)?;
     four_step_files(&a, &b, &c, omega, log_n, block)?;
-    let out = read_elems_at(&a, 0, n)?;
-    for path in [pa, pb, pc] {
-        std::fs::remove_file(path).ok();
-    }
-    Ok(out)
+    read_at(&a, 0, n)
 }
 
 /// Out-of-core `coeff_to_extended`: the extended-domain transform halo2 runs on
@@ -276,37 +255,33 @@ pub fn coeff_to_extended_ooc(
     block: usize,
 ) -> io::Result<()> {
     assert_eq!(coeffs.len(), 1 << k);
-    // distribute_powers_zeta: coset_powers = [zeta, zeta^2], a[i] *= coset_powers[i%3 - 1].
-    let coset = [zeta, zeta.square()];
-    let mut c: Vec<Fr> = coeffs.to_vec();
-    for (i, v) in c.iter_mut().enumerate() {
-        let j = i % 3;
-        if j != 0 {
-            *v *= coset[j - 1];
-        }
-    }
-
+    check_block(block)?;
     let ext_len = 1usize << extended_k;
-    let pid = std::process::id();
-    let p = |s: &str| dir.join(format!("hs_c2e_{pid}_{s}.bin"));
-    let (pb, pc) = (p("b"), p("c"));
-    // `a` is the output file (and scratch step-0 input); set_len zero-fills the pad.
-    let a = scratch(out_path, ext_len)?;
-    let b = scratch(&pb, ext_len)?;
-    let c_file = scratch(&pc, ext_len)?;
-    write_elems_at(&a, 0, &c)?; // first 2^k records; rest stay zero (the pad)
+    // `a` is the output file (and scratch step-0 input); it starts zeroed, which is
+    // the pad beyond the 2^k coefficients.
+    let a = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(out_path)?;
+    a.set_len((ext_len * FR_SZ) as u64)?;
+    let b = zeroed_scratch(dir, ext_len)?;
+    let c = zeroed_scratch(dir, ext_len)?;
 
-    four_step_files(&a, &b, &c_file, extended_omega, extended_k, block)?;
-
-    std::fs::remove_file(pb).ok();
-    std::fs::remove_file(pc).ok();
-    Ok(())
+    // distribute_powers_zeta: a[i] *= zeta^(i mod 3), applied on the way to disk.
+    let coset = [Fr::ONE, zeta, zeta.square()];
+    write_mapped_at(&a, 0, coeffs, |i, v| match i % 3 {
+        0 => v,
+        j => v * coset[j],
+    })?;
+    four_step_files(&a, &b, &c, extended_omega, extended_k, block)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use halo2curves::group::ff::PrimeField;
+    use halo2curves::group::ff::{PrimeField, WithSmallOrderMulGroup};
 
     /// A primitive `2^log_n`-th root of unity in `Fr` (halo2's convention).
     fn omega(log_n: u32) -> Fr {
@@ -350,5 +325,53 @@ mod tests {
             let got = four_step_ooc(&x, w, log_n as usize, &dir, 4).unwrap();
             assert_eq!(got, direct, "four_step_ooc != best_fft at log_n={log_n}");
         }
+    }
+
+    // Scratch files were once named by pid alone, so transforms running at the same
+    // time in one process overwrote each other and returned garbage.
+    #[test]
+    fn concurrent_transforms_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!("hs_fft_conc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = omega(9);
+        std::thread::scope(|s| {
+            for t in 1..=8u64 {
+                let dir = &dir;
+                s.spawn(move || {
+                    let x: Vec<Fr> = sample(512).iter().map(|v| v * Fr::from(t)).collect();
+                    let mut direct = x.clone();
+                    best_fft(&mut direct, w, 9);
+                    assert_eq!(four_step_ooc(&x, w, 9, dir, 8).unwrap(), direct);
+                });
+            }
+        });
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(left, 0, "scratch files left behind");
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    // The coset shift and zero pad, against the same steps done in RAM.
+    #[test]
+    fn coeff_to_extended_matches_incore() {
+        let dir = std::env::temp_dir();
+        let out = dir.join(format!("hs_c2e_out_{}.bin", std::process::id()));
+        for (k, ext_k) in [(3usize, 5usize), (6, 8), (13, 15)] {
+            let (x, w) = (sample(1 << k), omega(ext_k as u32));
+            let mut want = x.clone();
+            for (i, v) in want.iter_mut().enumerate() {
+                *v *= Fr::ZETA.pow_vartime([i as u64 % 3]);
+            }
+            want.resize(1 << ext_k, Fr::ZERO);
+            best_fft(&mut want, w, ext_k as u32);
+            coeff_to_extended_ooc(&x, Fr::ZETA, w, k, ext_k, &out, &dir, 64).unwrap();
+            assert_eq!(read_to_vec(&out, 1 << ext_k).unwrap(), want, "k={k}");
+        }
+        std::fs::remove_file(&out).ok();
+    }
+
+    #[test]
+    fn zero_block_is_an_error() {
+        let e = four_step_ooc(&sample(4), omega(2), 2, &std::env::temp_dir(), 0).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     }
 }

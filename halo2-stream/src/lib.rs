@@ -15,4 +15,5 @@
 pub mod disk;
 pub mod fft;
 pub mod msm;
+mod records;
 pub mod tiled;
