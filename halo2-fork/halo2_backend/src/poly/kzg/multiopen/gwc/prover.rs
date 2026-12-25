@@ -74,7 +74,7 @@ where
             poly_batch[0] -= eval_batch;
 
             let witness_poly = Polynomial {
-                values: kate_division(&poly_batch, z),
+                values: kate_division(poly_batch, z),
                 _marker: PhantomData,
             };
             let w = self

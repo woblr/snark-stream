@@ -7,7 +7,7 @@ use crate::plonk::{
     circuit::{ConstraintSystemBack, ExpressionBack, VarBack},
     lookup, permutation, ProvingKey,
 };
-use crate::poly::spilled::{Column, SpilledPoly};
+use crate::poly::spilled::{Column, SpilledCoset, SpilledPoly};
 use crate::poly::{Basis, LagrangeBasis};
 use crate::{
     arithmetic::{parallelize, CurveAffine},
@@ -699,7 +699,7 @@ impl<C: CurveAffine> Evaluator<C> {
     /// to scratch files one at a time and read back a window per tile, and the output
     /// `values` accumulator is streamed to disk a tile at a time. So in-core
     /// `evaluate_h` holds every fresh coset *plus* the whole accumulator resident at
-    /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one coset during
+    /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one column during
     /// the spill phase and `O(tile)` per thread during the evaluation. The proving-key
     /// cosets (`fixed_cosets`, `l0/l_last/l_active`, `permutation.cosets`) are read a
     /// window at a time too, from RAM or from disk ([`ProvingKey::spill`]).
@@ -720,7 +720,7 @@ impl<C: CurveAffine> Evaluator<C> {
         permutations: &[permutation::prover::Committed<C>],
         tile: usize,
         dir: &std::path::Path,
-    ) -> std::io::Result<Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>> {
+    ) -> std::io::Result<SpilledCoset> {
         let domain = &pk.vk.domain;
         let size = domain.extended_len();
         let rot_scale = 1i32 << (domain.extended_k() - domain.k());
@@ -783,17 +783,14 @@ impl<C: CurveAffine> Evaluator<C> {
             .max(lookup_rot);
         let halo = max_rot * rot_scale as usize;
 
-        // Spill every advice / instance coset to disk one at a time (peak = one
-        // coset), instead of materialising them all in RAM.
-        let spill = |poly: &Polynomial<C::ScalarExt, Coeff>| {
-            let ext = domain.coeff_to_extended(poly.clone());
-            SpilledPoly::create(dir, &ext.values)
-        };
-        let advice_d: Vec<Vec<SpilledPoly>> = advice_polys
+        // Spill every advice / instance coset to disk a part at a time (peak = one
+        // column), instead of materialising them all in RAM.
+        let spill = |poly: &Polynomial<C::ScalarExt, Coeff>| SpilledCoset::create(dir, domain, poly);
+        let advice_d: Vec<Vec<SpilledCoset>> = advice_polys
             .iter()
             .map(|aps| aps.iter().map(spill).collect::<std::io::Result<_>>())
             .collect::<std::io::Result<_>>()?;
-        let instance_d: Vec<Vec<SpilledPoly>> = instance_polys
+        let instance_d: Vec<Vec<SpilledCoset>> = instance_polys
             .iter()
             .map(|ips| ips.iter().map(spill).collect::<std::io::Result<_>>())
             .collect::<std::io::Result<_>>()?;
@@ -803,13 +800,13 @@ impl<C: CurveAffine> Evaluator<C> {
             _marker: std::marker::PhantomData,
         };
         // Window of a coset spilled above.
-        let dwin = |rc: &SpilledPoly, s: usize, wl: usize| -> std::io::Result<_> {
+        let dwin = |rc: &SpilledCoset, s: usize, wl: usize| -> std::io::Result<_> {
             Ok(poly(rc.window(s, halo, wl)?))
         };
         // Window of a proving-key coset.
         let win = |coset: Column<C::ScalarExt, ExtendedLagrangeCoeff>, s: usize, wl: usize| -> std::io::Result<_> {
             match coset {
-                Column::Spilled(rc) => dwin(rc, s, wl),
+                Column::Spilled(rc) => Ok(poly(rc.window(s, halo, wl)?)),
                 Column::Resident(coset) => {
                     let lo = s as i64 - halo as i64;
                     let at = |j| coset[(lo + j as i64).rem_euclid(size as i64) as usize];
@@ -819,7 +816,7 @@ impl<C: CurveAffine> Evaluator<C> {
         };
 
         // The output accumulator, streamed to disk a tile at a time.
-        let acc = SpilledPoly::zeroed::<C::ScalarExt>(dir, size)?;
+        let acc = SpilledCoset::zeroed(dir, domain)?;
 
         let trace = std::env::var("SS_RSS_TRACE").is_ok();
         if trace {
@@ -837,12 +834,12 @@ impl<C: CurveAffine> Evaluator<C> {
             .zip(lookups.iter())
         {
             // Spill the per-instance product / permuted cosets (one at a time).
-            let shuffle_d: Vec<SpilledPoly> = shuffles_inst
+            let shuffle_d: Vec<SpilledCoset> = shuffles_inst
                 .iter()
                 .map(|sh| spill(&sh.product_poly))
                 .collect::<std::io::Result<_>>()?;
             #[allow(clippy::type_complexity)]
-            let lookup_d: Vec<(SpilledPoly, SpilledPoly, SpilledPoly)> = lookups_inst
+            let lookup_d: Vec<(SpilledCoset, SpilledCoset, SpilledCoset)> = lookups_inst
                 .iter()
                 .map(|lk| {
                     Ok((
@@ -853,7 +850,7 @@ impl<C: CurveAffine> Evaluator<C> {
                 })
                 .collect::<std::io::Result<_>>()?;
             let sets = &permutation.sets;
-            let ppc_d: Vec<SpilledPoly> = sets
+            let ppc_d: Vec<SpilledCoset> = sets
                 .iter()
                 .map(|set| spill(&set.permutation_product_poly))
                 .collect::<std::io::Result<_>>()?;
@@ -1066,8 +1063,7 @@ impl<C: CurveAffine> Evaluator<C> {
             })?;
         }
 
-        // Only here is the quotient domain-sized.
-        Ok(poly(acc.window(0, 0, size)?))
+        Ok(acc)
     }
 
     /// Evaluate h poly
@@ -1442,6 +1438,7 @@ pub fn ss_bench_quotient<C: CurveAffine>(
                 tile,
                 dir,
             )
+            .and_then(|h| h.load())
             .expect("evaluate_h_ooc_disk")
     } else {
         pk.ev.evaluate_h(

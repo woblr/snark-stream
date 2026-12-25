@@ -22,6 +22,69 @@ index e46a42e..99b4922 100644
  
  [dev-dependencies]
  assert_matches = "1.5"
+diff --git a/halo2_backend/src/arithmetic.rs b/halo2_backend/src/arithmetic.rs
+index d44ef4f..b44b854 100644
+--- a/halo2_backend/src/arithmetic.rs
++++ b/halo2_backend/src/arithmetic.rs
+@@ -97,26 +97,16 @@ pub(crate) fn compute_inner_product<F: Field>(a: &[F], b: &[F]) -> F {
+ }
+ 
+ /// Divides polynomial `a` in `X` by `X - b` with
+-/// no remainder.
+-pub(crate) fn kate_division<'a, F: Field, I: IntoIterator<Item = &'a F>>(a: I, mut b: F) -> Vec<F>
+-where
+-    I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
+-{
+-    b = -b;
+-    let a = a.into_iter();
+-
+-    let mut q = vec![F::ZERO; a.len() - 1];
+-
+-    let mut tmp = F::ZERO;
+-    for (q, r) in q.iter_mut().rev().zip(a.rev()) {
+-        let mut lead_coeff = *r;
+-        lead_coeff.sub_assign(&tmp);
+-        *q = lead_coeff;
+-        tmp = lead_coeff;
+-        tmp.mul_assign(&b);
++/// no remainder, reusing `a` for the quotient.
++pub(crate) fn kate_division<F: Field>(mut a: Vec<F>, b: F) -> Vec<F> {
++    let mut carry = F::ZERO;
++    for coeff in a[1..].iter_mut().rev() {
++        *coeff += carry;
++        carry = *coeff * b;
+     }
+-
+-    q
++    // Coefficient `i` of the quotient is now at `i + 1`.
++    a.remove(0);
++    a
+ }
+ 
+ /// This utility function will parallelize an operation that is to be
+@@ -278,3 +268,22 @@ fn test_lagrange_interpolate() {
+         }
+     }
+ }
++
++#[test]
++fn test_kate_division() {
++    use halo2curves::pasta::Fp;
++    use rand_core::OsRng;
++
++    for n in [1, 2, 9] {
++        let quotient: Vec<_> = (0..n - 1).map(|_| Fp::random(OsRng)).collect();
++        let b = Fp::random(OsRng);
++        // quotient * (X - b), plus a remainder that is to be ignored
++        let mut a = vec![Fp::ZERO; n];
++        a[0] = Fp::random(OsRng);
++        for (i, q) in quotient.iter().enumerate() {
++            a[i + 1] += q;
++            a[i] -= *q * b;
++        }
++        assert_eq!(kate_division(a, b), quotient);
++    }
++}
 diff --git a/halo2_backend/src/plonk.rs b/halo2_backend/src/plonk.rs
 index b98da02..07b1eeb 100644
 --- a/halo2_backend/src/plonk.rs
@@ -236,14 +299,14 @@ index b98da02..07b1eeb 100644
      }
  
 diff --git a/halo2_backend/src/plonk/evaluation.rs b/halo2_backend/src/plonk/evaluation.rs
-index 9e6dc0b..82b0b1e 100644
+index 9e6dc0b..c84a380 100644
 --- a/halo2_backend/src/plonk/evaluation.rs
 +++ b/halo2_backend/src/plonk/evaluation.rs
 @@ -7,6 +7,7 @@ use crate::plonk::{
      circuit::{ConstraintSystemBack, ExpressionBack, VarBack},
      lookup, permutation, ProvingKey,
  };
-+use crate::poly::spilled::{Column, SpilledPoly};
++use crate::poly::spilled::{Column, SpilledCoset, SpilledPoly};
  use crate::poly::{Basis, LagrangeBasis};
  use crate::{
      arithmetic::{parallelize, CurveAffine},
@@ -294,7 +357,7 @@ index 9e6dc0b..82b0b1e 100644
  /// Value used in [`Calculation`]
  #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
  enum ValueSource {
-@@ -312,6 +346,730 @@ impl<C: CurveAffine> Evaluator<C> {
+@@ -312,6 +346,726 @@ impl<C: CurveAffine> Evaluator<C> {
          ev
      }
  
@@ -651,7 +714,7 @@ index 9e6dc0b..82b0b1e 100644
 +    /// to scratch files one at a time and read back a window per tile, and the output
 +    /// `values` accumulator is streamed to disk a tile at a time. So in-core
 +    /// `evaluate_h` holds every fresh coset *plus* the whole accumulator resident at
-+    /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one coset during
++    /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one column during
 +    /// the spill phase and `O(tile)` per thread during the evaluation. The proving-key
 +    /// cosets (`fixed_cosets`, `l0/l_last/l_active`, `permutation.cosets`) are read a
 +    /// window at a time too, from RAM or from disk ([`ProvingKey::spill`]).
@@ -672,7 +735,7 @@ index 9e6dc0b..82b0b1e 100644
 +        permutations: &[permutation::prover::Committed<C>],
 +        tile: usize,
 +        dir: &std::path::Path,
-+    ) -> std::io::Result<Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>> {
++    ) -> std::io::Result<SpilledCoset> {
 +        let domain = &pk.vk.domain;
 +        let size = domain.extended_len();
 +        let rot_scale = 1i32 << (domain.extended_k() - domain.k());
@@ -735,17 +798,14 @@ index 9e6dc0b..82b0b1e 100644
 +            .max(lookup_rot);
 +        let halo = max_rot * rot_scale as usize;
 +
-+        // Spill every advice / instance coset to disk one at a time (peak = one
-+        // coset), instead of materialising them all in RAM.
-+        let spill = |poly: &Polynomial<C::ScalarExt, Coeff>| {
-+            let ext = domain.coeff_to_extended(poly.clone());
-+            SpilledPoly::create(dir, &ext.values)
-+        };
-+        let advice_d: Vec<Vec<SpilledPoly>> = advice_polys
++        // Spill every advice / instance coset to disk a part at a time (peak = one
++        // column), instead of materialising them all in RAM.
++        let spill = |poly: &Polynomial<C::ScalarExt, Coeff>| SpilledCoset::create(dir, domain, poly);
++        let advice_d: Vec<Vec<SpilledCoset>> = advice_polys
 +            .iter()
 +            .map(|aps| aps.iter().map(spill).collect::<std::io::Result<_>>())
 +            .collect::<std::io::Result<_>>()?;
-+        let instance_d: Vec<Vec<SpilledPoly>> = instance_polys
++        let instance_d: Vec<Vec<SpilledCoset>> = instance_polys
 +            .iter()
 +            .map(|ips| ips.iter().map(spill).collect::<std::io::Result<_>>())
 +            .collect::<std::io::Result<_>>()?;
@@ -755,13 +815,13 @@ index 9e6dc0b..82b0b1e 100644
 +            _marker: std::marker::PhantomData,
 +        };
 +        // Window of a coset spilled above.
-+        let dwin = |rc: &SpilledPoly, s: usize, wl: usize| -> std::io::Result<_> {
++        let dwin = |rc: &SpilledCoset, s: usize, wl: usize| -> std::io::Result<_> {
 +            Ok(poly(rc.window(s, halo, wl)?))
 +        };
 +        // Window of a proving-key coset.
 +        let win = |coset: Column<C::ScalarExt, ExtendedLagrangeCoeff>, s: usize, wl: usize| -> std::io::Result<_> {
 +            match coset {
-+                Column::Spilled(rc) => dwin(rc, s, wl),
++                Column::Spilled(rc) => Ok(poly(rc.window(s, halo, wl)?)),
 +                Column::Resident(coset) => {
 +                    let lo = s as i64 - halo as i64;
 +                    let at = |j| coset[(lo + j as i64).rem_euclid(size as i64) as usize];
@@ -771,7 +831,7 @@ index 9e6dc0b..82b0b1e 100644
 +        };
 +
 +        // The output accumulator, streamed to disk a tile at a time.
-+        let acc = SpilledPoly::zeroed::<C::ScalarExt>(dir, size)?;
++        let acc = SpilledCoset::zeroed(dir, domain)?;
 +
 +        let trace = std::env::var("SS_RSS_TRACE").is_ok();
 +        if trace {
@@ -789,12 +849,12 @@ index 9e6dc0b..82b0b1e 100644
 +            .zip(lookups.iter())
 +        {
 +            // Spill the per-instance product / permuted cosets (one at a time).
-+            let shuffle_d: Vec<SpilledPoly> = shuffles_inst
++            let shuffle_d: Vec<SpilledCoset> = shuffles_inst
 +                .iter()
 +                .map(|sh| spill(&sh.product_poly))
 +                .collect::<std::io::Result<_>>()?;
 +            #[allow(clippy::type_complexity)]
-+            let lookup_d: Vec<(SpilledPoly, SpilledPoly, SpilledPoly)> = lookups_inst
++            let lookup_d: Vec<(SpilledCoset, SpilledCoset, SpilledCoset)> = lookups_inst
 +                .iter()
 +                .map(|lk| {
 +                    Ok((
@@ -805,7 +865,7 @@ index 9e6dc0b..82b0b1e 100644
 +                })
 +                .collect::<std::io::Result<_>>()?;
 +            let sets = &permutation.sets;
-+            let ppc_d: Vec<SpilledPoly> = sets
++            let ppc_d: Vec<SpilledCoset> = sets
 +                .iter()
 +                .map(|set| spill(&set.permutation_product_poly))
 +                .collect::<std::io::Result<_>>()?;
@@ -1018,14 +1078,13 @@ index 9e6dc0b..82b0b1e 100644
 +            })?;
 +        }
 +
-+        // Only here is the quotient domain-sized.
-+        Ok(poly(acc.window(0, 0, size)?))
++        Ok(acc)
 +    }
 +
      /// Evaluate h poly
      #[allow(clippy::too_many_arguments)]
      pub(in crate::plonk) fn evaluate_h(
-@@ -328,6 +1086,7 @@ impl<C: CurveAffine> Evaluator<C> {
+@@ -328,6 +1082,7 @@ impl<C: CurveAffine> Evaluator<C> {
          shuffles: &[Vec<shuffle::prover::Committed<C>>],
          permutations: &[permutation::prover::Committed<C>],
      ) -> Polynomial<C::ScalarExt, ExtendedLagrangeCoeff> {
@@ -1033,7 +1092,7 @@ index 9e6dc0b..82b0b1e 100644
          let domain = &pk.vk.domain;
          let size = domain.extended_len();
          let rot_scale = 1 << (domain.extended_k() - domain.k());
-@@ -362,6 +1121,13 @@ impl<C: CurveAffine> Evaluator<C> {
+@@ -362,6 +1117,13 @@ impl<C: CurveAffine> Evaluator<C> {
  
          let mut values = domain.empty_extended();
  
@@ -1047,7 +1106,7 @@ index 9e6dc0b..82b0b1e 100644
          // Core expression evaluations
          let num_threads = multicore::current_num_threads();
          for ((((advice, instance), lookups), shuffles), permutation) in advice
-@@ -631,6 +1397,76 @@ impl<C: CurveAffine> Evaluator<C> {
+@@ -631,6 +1393,77 @@ impl<C: CurveAffine> Evaluator<C> {
      }
  }
  
@@ -1096,6 +1155,7 @@ index 9e6dc0b..82b0b1e 100644
 +                tile,
 +                dir,
 +            )
++            .and_then(|h| h.load())
 +            .expect("evaluate_h_ooc_disk")
 +    } else {
 +        pk.ev.evaluate_h(
@@ -1415,10 +1475,10 @@ index 3d40c41..3e774f7 100644
                      }),
              )
 diff --git a/halo2_backend/src/plonk/prover.rs b/halo2_backend/src/plonk/prover.rs
-index 08538d8..51f68dd 100644
+index 08538d8..25ad0f0 100644
 --- a/halo2_backend/src/plonk/prover.rs
 +++ b/halo2_backend/src/plonk/prover.rs
-@@ -531,26 +531,136 @@ impl<
+@@ -531,26 +531,137 @@ impl<
          // [TRANSCRIPT-13]
          let y: ChallengeY<_> = self.transcript.squeeze_challenge_scalar();
  
@@ -1486,9 +1546,9 @@ index 08538d8..51f68dd 100644
 +                    tile,
 +                    &dir,
 +                )
-+                .expect("evaluate_h_ooc_disk")
++                .map(vanishing::prover::Quotient::Spilled)?
 +        } else {
-+            self.pk.ev.evaluate_h(
++            vanishing::prover::Quotient::Resident(self.pk.ev.evaluate_h(
 +                self.pk,
 +                &advice_slices,
 +                &instance_slices,
@@ -1500,7 +1560,7 @@ index 08538d8..51f68dd 100644
 +                &lookups_committed,
 +                &shuffles_committed,
 +                &permutations_committed,
-+            )
++            ))
 +        };
 +
 +        // snark-stream: recompute the quotient out-of-core (tiled, windowed
@@ -1525,12 +1585,12 @@ index 08538d8..51f68dd 100644
 +                tile,
 +            );
 +            assert_eq!(
-+                h_poly.values, h_ooc.values,
++                h_poly.load()?.values, h_ooc.values,
 +                "SS_CHECK_OOC_H: evaluate_h_ooc != evaluate_h"
 +            );
 +            eprintln!(
 +                "SS_CHECK_OOC_H: out-of-core quotient == in-core, {} extended values, tile={tile}",
-+                h_poly.values.len()
++                self.pk.vk.domain.extended_len()
 +            );
 +        }
 +
@@ -1562,20 +1622,21 @@ index 08538d8..51f68dd 100644
 +                    tile,
 +                    std::path::Path::new(&dir),
 +                )
++                .and_then(|h| h.load())
 +                .expect("evaluate_h_ooc_disk");
 +            assert_eq!(
-+                h_poly.values, h_disk.values,
++                h_poly.load()?.values, h_disk.values,
 +                "SS_CHECK_OOC_DISK: evaluate_h_ooc_disk != evaluate_h"
 +            );
 +            eprintln!(
 +                "SS_CHECK_OOC_DISK: disk-backed quotient == in-core, {} extended values, tile={tile}",
-+                h_poly.values.len()
++                self.pk.vk.domain.extended_len()
 +            );
 +        }
  
          // 8. Construct the vanishing argument's h(X) commitments --------------------------------------
          // [TRANSCRIPT-14]
-@@ -577,9 +687,14 @@ impl<
+@@ -577,9 +688,14 @@ impl<
  
          // 12. Evaluate permutation, lookups and shuffles at x -----------------------------------
  
@@ -1591,7 +1652,7 @@ index 08538d8..51f68dd 100644
  
          // Evaluate the permutations, if any, at omega^i x.
          // [TRANSCRIPT-21]
-@@ -612,7 +727,7 @@ impl<
+@@ -612,7 +728,7 @@ impl<
                              .iter()
                              .map(move |&(column, at)| ProverQuery {
                                  point: self.pk.vk.domain.rotate_omega(*x, at),
@@ -1600,7 +1661,7 @@ index 08538d8..51f68dd 100644
                              }),
                      )
                      // Permutations
-@@ -631,12 +746,16 @@ impl<
+@@ -631,12 +747,16 @@ impl<
                      .iter()
                      .map(|&(column, at)| ProverQuery {
                          point: self.pk.vk.domain.rotate_omega(*x, at),
@@ -1619,7 +1680,7 @@ index 08538d8..51f68dd 100644
              // We query the h(X) polynomial at x
              .chain(vanishing.open(x));
  
-@@ -676,7 +795,6 @@ impl<
+@@ -676,7 +796,6 @@ impl<
                              &self.pk.vk.domain,
                              theta,
                              &advice.advice_polys,
@@ -1627,7 +1688,7 @@ index 08538d8..51f68dd 100644
                              &instance.instance_values,
                              challenges,
                              &mut self.rng,
-@@ -716,9 +834,7 @@ impl<
+@@ -716,9 +835,7 @@ impl<
                      &self.pk.vk.cs.permutation,
                      self.params,
                      self.pk,
@@ -1637,7 +1698,7 @@ index 08538d8..51f68dd 100644
                      &instance.instance_values,
                      beta,
                      gamma,
-@@ -793,7 +909,6 @@ impl<
+@@ -793,7 +910,6 @@ impl<
                              theta,
                              gamma,
                              &advice.advice_polys,
@@ -1645,7 +1706,19 @@ index 08538d8..51f68dd 100644
                              &instance.instance_values,
                              challenges,
                              &mut self.rng,
-@@ -901,19 +1016,17 @@ impl<
+@@ -846,10 +962,7 @@ impl<
+     fn gen_constructed_vanishing(
+         &mut self,
+         vanishing: vanishing::prover::Committed<Scheme::Curve>,
+-        h_poly: Polynomial<
+-            <<Scheme as CommitmentScheme>::Curve as CurveAffine>::ScalarExt,
+-            crate::poly::ExtendedLagrangeCoeff,
+-        >,
++        h_poly: vanishing::prover::Quotient<Scheme::Scalar>,
+     ) -> Result<vanishing::prover::Constructed<Scheme::Curve>, Error>
+     where
+         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
+@@ -901,19 +1014,17 @@ impl<
      where
          Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
      {
@@ -1762,35 +1835,171 @@ index b940f16..9589314 100644
      }
  }
 diff --git a/halo2_backend/src/plonk/vanishing/prover.rs b/halo2_backend/src/plonk/vanishing/prover.rs
-index 11b034b..728433a 100644
+index 11b034b..d6eafd3 100644
 --- a/halo2_backend/src/plonk/vanishing/prover.rs
 +++ b/halo2_backend/src/plonk/vanishing/prover.rs
-@@ -118,12 +118,18 @@ impl<C: CurveAffine> Committed<C> {
-         // it always lies on a power-of-two boundary.
-         h_poly.truncate(((1u64 << domain.k()) as usize) * domain.get_quotient_poly_degree());
+@@ -1,19 +1,20 @@
+-use std::{collections::HashMap, iter};
++use std::{borrow::Cow, collections::HashMap, iter};
  
+ use crate::plonk::Error;
+ use group::Curve;
+-use halo2_middleware::ff::Field;
++use halo2_middleware::ff::{Field, PrimeField};
+ use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
+ use rand_chacha::ChaCha20Rng;
+ use rand_core::{RngCore, SeedableRng};
+ 
+ use super::Argument;
+ use crate::{
+-    arithmetic::{eval_polynomial, parallelize, CurveAffine},
++    arithmetic::{eval_polynomial, parallelize, powers, CurveAffine},
+     multicore::current_num_threads,
+     plonk::ChallengeX,
+     poly::{
+         commitment::{Blind, ParamsProver},
++        spilled::{SpilledCoset, StoredPoly},
+         Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial, ProverQuery,
+     },
+     transcript::{EncodedChallenge, TranscriptWrite},
+@@ -23,8 +24,26 @@ pub(in crate::plonk) struct Committed<C: CurveAffine> {
+     random_poly: Polynomial<C::Scalar, Coeff>,
+ }
+ 
++/// The numerator of the quotient over the extended domain, before the division by
++/// `X^n - 1`, wherever it was computed.
++pub(in crate::plonk) enum Quotient<F> {
++    Resident(Polynomial<F, ExtendedLagrangeCoeff>),
++    Spilled(SpilledCoset),
++}
++
++impl<F: PrimeField> Quotient<F> {
++    pub(in crate::plonk) fn load(
++        &self,
++    ) -> std::io::Result<Cow<'_, Polynomial<F, ExtendedLagrangeCoeff>>> {
++        Ok(match self {
++            Self::Resident(h) => Cow::Borrowed(h),
++            Self::Spilled(h) => Cow::Owned(h.load()?),
++        })
++    }
++}
++
+ pub(in crate::plonk) struct Constructed<C: CurveAffine> {
+-    h_pieces: Vec<Polynomial<C::Scalar, Coeff>>,
++    h_pieces: Vec<StoredPoly<C::Scalar, Coeff>>,
+     committed: Committed<C>,
+ }
+ 
+@@ -103,44 +122,62 @@ impl<C: CurveAffine> Committed<C> {
+         engine: &PlonkEngine<C, M>,
+         params: &P,
+         domain: &EvaluationDomain<C::Scalar>,
+-        h_poly: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
++        h_poly: Quotient<C::Scalar>,
+         mut rng: R,
+         transcript: &mut T,
+     ) -> Result<Constructed<C>, Error> {
+-        // Divide by t(X) = X^{params.n} - 1.
+-        let h_poly = domain.divide_by_vanishing_poly(h_poly);
+-
+-        // Obtain final h(X) polynomial
+-        let mut h_poly = domain.extended_to_coeff(h_poly);
+-
+-        // Truncate it to match the size of the quotient polynomial; the
+-        // evaluation domain might be slightly larger than necessary because
+-        // it always lies on a power-of-two boundary.
+-        h_poly.truncate(((1u64 << domain.k()) as usize) * domain.get_quotient_poly_degree());
+-
 -        // Split h(X) up into pieces
 -        let h_pieces = h_poly
 -            .chunks_exact(params.n() as usize)
 -            .map(|v| domain.coeff_from_vec(v.to_vec()))
 -            .collect::<Vec<_>>();
 -        drop(h_poly);
-+        // Split h(X) up into pieces, from the end so that each can be released as it
-+        // is copied: only one piece is ever held twice.
-+        let n = params.n() as usize;
-+        let mut h_pieces: Vec<_> = (0..h_poly.len() / n)
-+            .rev()
-+            .map(|i| {
-+                let piece = h_poly.split_off(i * n);
-+                h_poly.shrink_to_fit();
-+                domain.coeff_from_vec(piece)
-+            })
-+            .collect();
-+        h_pieces.reverse();
-         let h_blinds: Vec<_> = h_pieces
-             .iter()
+-        let h_blinds: Vec<_> = h_pieces
+-            .iter()
++        let h_blinds: Vec<_> = (0..domain.get_quotient_poly_degree())
              .map(|_| Blind(C::Scalar::random(&mut rng)))
-@@ -185,11 +191,11 @@ impl<C: CurveAffine> Evaluated<C> {
+             .collect();
++        let mut h_blinds = h_blinds.into_iter();
++        // Compute the commitment to the next h(X) piece
++        let mut h_commitments_projective = vec![];
++        let mut commit = |h_piece: &Polynomial<C::Scalar, Coeff>| {
++            let blind = h_blinds.next().expect("a blind for each piece");
++            h_commitments_projective.push(params.commit(&engine.msm_backend, h_piece, blind));
++        };
+ 
+-        // Compute commitments to each h(X) piece
+-        let h_commitments = {
+-            let h_commitments_projective: Vec<_> = h_pieces
+-                .iter()
+-                .zip(h_blinds.iter())
+-                .map(|(h_piece, blind)| params.commit(&engine.msm_backend, h_piece, *blind))
+-                .collect();
+-            let mut h_commitments = vec![C::identity(); h_commitments_projective.len()];
+-            C::Curve::batch_normalize(&h_commitments_projective, &mut h_commitments);
+-            h_commitments
++        let h_pieces: Vec<_> = match h_poly {
++            Quotient::Resident(h_poly) => {
++                // Divide by t(X) = X^{params.n} - 1.
++                let h_poly = domain.divide_by_vanishing_poly(h_poly);
++
++                // Obtain final h(X) polynomial
++                let mut h_poly = domain.extended_to_coeff(h_poly);
++
++                // Truncate it to match the size of the quotient polynomial; the
++                // evaluation domain might be slightly larger than necessary because
++                // it always lies on a power-of-two boundary.
++                h_poly.truncate(
++                    ((1u64 << domain.k()) as usize) * domain.get_quotient_poly_degree(),
++                );
++
++                // Split h(X) up into pieces, from the end so that each can be released as
++                // it is copied: only one piece is ever held twice.
++                let n = params.n() as usize;
++                let mut h_pieces: Vec<_> = (0..h_poly.len() / n)
++                    .rev()
++                    .map(|i| {
++                        let piece = h_poly.split_off(i * n);
++                        h_poly.shrink_to_fit();
++                        domain.coeff_from_vec(piece)
++                    })
++                    .collect();
++                h_pieces.reverse();
++                h_pieces.iter().for_each(&mut commit);
++                h_pieces.into_iter().map(StoredPoly::Resident).collect()
++            }
++            // The same division and split, with one piece in RAM at a time.
++            Quotient::Spilled(h_poly) => h_poly
++                .into_quotient_pieces(domain, &mut commit)?
++                .into_iter()
++                .map(StoredPoly::Spilled)
++                .collect(),
+         };
+ 
++        let mut h_commitments = vec![C::identity(); h_commitments_projective.len()];
++        C::Curve::batch_normalize(&h_commitments_projective, &mut h_commitments);
++
+         // Hash each h(X) piece
+         for c in h_commitments {
+             transcript.write_point(c)?;
+@@ -161,11 +198,10 @@ impl<C: CurveAffine> Constructed<C> {
+         domain: &EvaluationDomain<C::Scalar>,
+         transcript: &mut T,
+     ) -> Result<Evaluated<C>, Error> {
+-        let h_poly = self
+-            .h_pieces
+-            .iter()
+-            .rev()
+-            .fold(domain.empty_coeff(), |acc, eval| acc * xn + eval);
++        let mut h_poly = domain.empty_coeff();
++        for (piece, power_of_xn) in self.h_pieces.iter().zip(powers(xn)) {
++            piece.column().add_scaled_to(&mut h_poly, power_of_xn)?;
++        }
+ 
+         let random_eval = eval_polynomial(&self.committed.random_poly, *x);
+         transcript.write_scalar(random_eval)?;
+@@ -185,11 +221,11 @@ impl<C: CurveAffine> Evaluated<C> {
          iter::empty()
              .chain(Some(ProverQuery {
                  point: *x,
@@ -1816,6 +2025,137 @@ index a78d043..e920e05 100644
  mod strategy;
  
  /// KZG commitment scheme
+diff --git a/halo2_backend/src/poly/domain.rs b/halo2_backend/src/poly/domain.rs
+index 70befd3..85a4e00 100644
+--- a/halo2_backend/src/poly/domain.rs
++++ b/halo2_backend/src/poly/domain.rs
+@@ -394,6 +394,78 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
+         });
+     }
+ 
++    /// How many cosets of the `2^k` domain the extended domain splits into. The value at
++    /// extended index `i` is the value at index `i / parts` of part `i % parts`.
++    pub(crate) fn extended_parts(&self) -> usize {
++        1 << (self.extended_k - self.k)
++    }
++
++    /// The values of `a` over one part of the extended domain, that is, every
++    /// `extended_parts()`-th value of [`Self::coeff_to_extended`] from `part` on, by an
++    /// FFT no larger than `a`.
++    pub(crate) fn coeff_to_extended_part(
++        &self,
++        mut a: Polynomial<F, Coeff>,
++        part: usize,
++    ) -> Vec<F> {
++        assert_eq!(a.values.len(), 1 << self.k);
++
++        let shift = self.g_coset * self.extended_omega.pow_vartime([part as u64]);
++        Self::distribute_powers(&mut a.values, shift);
++        best_fft(&mut a.values, self.omega, self.k);
++        a.values
++    }
++
++    /// From the values of a polynomial `h(X) (X^n - 1)` over one part of the extended
++    /// domain to the coefficients of the polynomial of degree below `n` that `h` agrees
++    /// with on that part. [`Self::quotient_piece_weights`] recovers `h` from all of them.
++    pub(crate) fn extended_part_to_quotient_residue(&self, mut a: Vec<F>, part: usize) -> Vec<F> {
++        assert_eq!(a.len(), 1 << self.k);
++
++        Self::ifft(
++            &mut a,
++            self.omega_inv,
++            self.k,
++            // X^n - 1 is constant over a part.
++            self.ifft_divisor * self.t_evaluations[part],
++        );
++        let unshift = self.g_coset_inv * self.extended_omega_inv.pow_vartime([part as u64]);
++        Self::distribute_powers(&mut a, unshift);
++        a
++    }
++
++    /// `w[m][j]` such that piece `m` of the quotient `h(X) = sum_m X^(nm) h_m(X)` is
++    /// `sum_j w[m][j] r_j(X)`, `r_j` being part `j`'s residue.
++    ///
++    /// On part `j`, `X^n` is the constant `c_j = zeta^n (extended_omega^n)^j`, so
++    /// `r_j = sum_m c_j^m h_m`: up to the powers of `zeta^n`, a DFT across the parts.
++    pub(crate) fn quotient_piece_weights(&self) -> Vec<Vec<F>> {
++        let parts = self.extended_parts();
++        let root_inv = self.extended_omega_inv.pow_vartime([self.n]);
++        let zeta_n_inv = self.g_coset_inv.pow_vartime([self.n]);
++        // 1 / parts = 2^k / 2^extended_k
++        let parts_inv = self.extended_ifft_divisor * F::from(self.n);
++        (0..self.get_quotient_poly_degree() as u64)
++            .map(|m| {
++                let scale = parts_inv * zeta_n_inv.pow_vartime([m]);
++                (0..parts as u64)
++                    .map(|j| scale * root_inv.pow_vartime([j * m]))
++                    .collect()
++            })
++            .collect()
++    }
++
++    /// `a[i] *= base^i`
++    fn distribute_powers(a: &mut [F], base: F) {
++        parallelize(a, |a, start| {
++            let mut power = base.pow_vartime([start as u64]);
++            for a in a {
++                *a *= &power;
++                power *= &base;
++            }
++        });
++    }
++
+     fn ifft(a: &mut [F], omega_inv: F, log_n: u32, divisor: F) {
+         best_fft(a, omega_inv, log_n);
+         parallelize(a, |a, _| {
+@@ -599,3 +671,47 @@ fn test_l_i() {
+         assert_eq!(eval_polynomial(&l[(8 - i) % 8][..], x), evaluations[7 - i]);
+     }
+ }
++
++#[test]
++fn extended_parts_match_the_whole_domain() {
++    use halo2curves::bn256::Fr;
++    use rand_core::OsRng;
++
++    // Quotient degrees that do and do not fill the extended domain, and no extension.
++    for j in [2, 3, 4, 5, 6] {
++        let domain = EvaluationDomain::<Fr>::new(j, 5);
++        let n = 1 << domain.k();
++        let parts = domain.extended_parts();
++        let a = domain.coeff_from_vec((0..n).map(|_| Fr::random(OsRng)).collect());
++        let whole = domain.coeff_to_extended(a.clone());
++        for part in 0..parts {
++            let expected: Vec<_> = whole.iter().skip(part).step_by(parts).copied().collect();
++            assert_eq!(domain.coeff_to_extended_part(a.clone(), part), expected);
++        }
++
++        // Any quotient of the right degree, through its product with X^n - 1.
++        let pieces: Vec<Vec<Fr>> = (0..domain.get_quotient_poly_degree())
++            .map(|_| (0..n).map(|_| Fr::random(OsRng)).collect())
++            .collect();
++        let omega = domain.get_extended_omega();
++        let product: Vec<Fr> = (0..domain.extended_len())
++            .map(|i| {
++                let x = Fr::ZETA * omega.pow_vartime([i as u64]);
++                let h = pieces.concat().iter().rev().fold(Fr::ZERO, |acc, c| acc * x + c);
++                h * (x.pow_vartime([n as u64]) - Fr::ONE)
++            })
++            .collect();
++        let residues: Vec<_> = (0..parts)
++            .map(|part| {
++                let values = product.iter().skip(part).step_by(parts).copied().collect();
++                domain.extended_part_to_quotient_residue(values, part)
++            })
++            .collect();
++        for (weights, piece) in domain.quotient_piece_weights().iter().zip(&pieces) {
++            for i in 0..n {
++                let value: Fr = weights.iter().zip(&residues).map(|(w, r)| *w * r[i]).sum();
++                assert_eq!(value, piece[i]);
++            }
++        }
++    }
++}
 diff --git a/halo2_backend/src/poly/kzg/commitment.rs b/halo2_backend/src/poly/kzg/commitment.rs
 index 89286cf..cf13183 100644
 --- a/halo2_backend/src/poly/kzg/commitment.rs
@@ -1985,7 +2325,7 @@ index 89286cf..cf13183 100644
          scalars.extend(poly.iter());
          let bases = &self.g;
 diff --git a/halo2_backend/src/poly/kzg/multiopen/gwc/prover.rs b/halo2_backend/src/poly/kzg/multiopen/gwc/prover.rs
-index 877b4af..1abac89 100644
+index 877b4af..cd1726e 100644
 --- a/halo2_backend/src/poly/kzg/multiopen/gwc/prover.rs
 +++ b/halo2_backend/src/poly/kzg/multiopen/gwc/prover.rs
 @@ -9,6 +9,7 @@ use crate::poly::{commitment::Blind, Polynomial};
@@ -2027,12 +2367,12 @@ index 877b4af..1abac89 100644
 -            let poly_batch = &poly_batch - eval_batch;
              let witness_poly = Polynomial {
 -                values: kate_division(&poly_batch.values, z),
-+                values: kate_division(&poly_batch, z),
++                values: kate_division(poly_batch, z),
                  _marker: PhantomData,
              };
              let w = self
 diff --git a/halo2_backend/src/poly/kzg/multiopen/shplonk/prover.rs b/halo2_backend/src/poly/kzg/multiopen/shplonk/prover.rs
-index 0964646..c6f5187 100644
+index 0964646..55340b7 100644
 --- a/halo2_backend/src/poly/kzg/multiopen/shplonk/prover.rs
 +++ b/halo2_backend/src/poly/kzg/multiopen/shplonk/prover.rs
 @@ -24,54 +24,55 @@ use std::io;
@@ -2045,7 +2385,7 @@ index 0964646..c6f5187 100644
 +    roots
          .iter()
 -        .fold(poly.values, |poly, point| kate_division(&poly, *point));
-+        .fold(poly, |poly, point| kate_division(&poly, *point))
++        .fold(poly, |poly, point| kate_division(poly, *point))
 +}
  
 -    poly
@@ -2387,19 +2727,19 @@ index 56b5f3e..e4dcdc9 100644
          PolynomialPointer { poly: self.poly }
 diff --git a/halo2_backend/src/poly/spilled.rs b/halo2_backend/src/poly/spilled.rs
 new file mode 100644
-index 0000000..9b542ba
+index 0000000..9ca0979
 --- /dev/null
 +++ b/halo2_backend/src/poly/spilled.rs
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,484 @@
 +//! snark-stream: polynomials kept in scratch files, and columns that may live either
 +//! there or in RAM.
 +
 +use std::borrow::Cow;
 +use std::marker::PhantomData;
 +
-+use group::ff::PrimeField;
++use group::ff::{PrimeField, WithSmallOrderMulGroup};
 +
-+use super::{Coeff, Polynomial};
++use super::{Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial};
 +use crate::arithmetic::{eval_polynomial, parallelize};
 +use crate::helpers::{SerdeFormat, SerdePrimeField};
 +
@@ -2525,7 +2865,134 @@ index 0000000..9b542ba
 +    }
 +}
 +
-+/// A column of the proving key, wherever it lives.
++/// Values over the extended domain in scratch files, one for each of the cosets of the
++/// `2^k` domain it is made of ([`EvaluationDomain::extended_parts`]). They can be made and
++/// used a part at a time, so nothing larger than a column has to be in RAM.
++#[derive(Debug)]
++pub(crate) struct SpilledCoset {
++    dir: std::path::PathBuf,
++    parts: Vec<SpilledPoly>,
++}
++
++impl SpilledCoset {
++    pub(crate) fn zeroed<F: WithSmallOrderMulGroup<3>>(
++        dir: &std::path::Path,
++        domain: &EvaluationDomain<F>,
++    ) -> std::io::Result<Self> {
++        Ok(Self {
++            dir: dir.to_path_buf(),
++            parts: (0..domain.extended_parts())
++                .map(|_| SpilledPoly::zeroed::<F>(dir, 1 << domain.k()))
++                .collect::<std::io::Result<_>>()?,
++        })
++    }
++
++    /// The values of [`EvaluationDomain::coeff_to_extended`].
++    pub(crate) fn create<F: WithSmallOrderMulGroup<3>>(
++        dir: &std::path::Path,
++        domain: &EvaluationDomain<F>,
++        poly: &Polynomial<F, Coeff>,
++    ) -> std::io::Result<Self> {
++        Ok(Self {
++            dir: dir.to_path_buf(),
++            parts: (0..domain.extended_parts())
++                .map(|part| {
++                    SpilledPoly::create(dir, &domain.coeff_to_extended_part(poly.clone(), part))
++                })
++                .collect::<std::io::Result<_>>()?,
++        })
++    }
++
++    fn size(&self) -> usize {
++        self.parts.len() * self.parts[0].size
++    }
++
++    /// Write consecutive extended values from index `start`.
++    pub(crate) fn write_at<F: PrimeField>(&self, start: usize, vals: &[F]) -> std::io::Result<()> {
++        let step = self.parts.len();
++        for offset in 0..step.min(vals.len()) {
++            let index = start + offset;
++            let vals: Vec<F> = vals[offset..].iter().step_by(step).copied().collect();
++            self.parts[index % step].write_at(index / step, &vals)?;
++        }
++        Ok(())
++    }
++
++    /// As [`SpilledPoly::window`], in extended indices.
++    pub(crate) fn window<F: PrimeField>(
++        &self,
++        start: usize,
++        halo: usize,
++        wl: usize,
++    ) -> std::io::Result<Vec<F>> {
++        let (step, size) = (self.parts.len(), self.size());
++        let first = (start as i64 - halo as i64).rem_euclid(size as i64) as usize;
++        let mut out = vec![F::ZERO; wl];
++        for offset in 0..step.min(wl) {
++            let index = (first + offset) % size;
++            let count = (wl - offset).div_ceil(step);
++            let vals = self.parts[index % step].window::<F>(index / step, 0, count)?;
++            for (out, val) in out[offset..].iter_mut().step_by(step).zip(vals) {
++                *out = val;
++            }
++        }
++        Ok(out)
++    }
++
++    /// All of it, in RAM.
++    pub(crate) fn load<F: PrimeField>(
++        &self,
++    ) -> std::io::Result<Polynomial<F, ExtendedLagrangeCoeff>> {
++        Ok(Polynomial {
++            values: self.window(0, 0, self.size())?,
++            _marker: PhantomData,
++        })
++    }
++
++    /// Divide the polynomial with these values by `X^n - 1` and hand the coefficients of
++    /// the quotient to `f` in pieces of `n`, holding one piece in RAM at a time. Returns
++    /// the pieces on disk.
++    pub(crate) fn into_quotient_pieces<F: WithSmallOrderMulGroup<3>>(
++        self,
++        domain: &EvaluationDomain<F>,
++        mut f: impl FnMut(&Polynomial<F, Coeff>),
++    ) -> std::io::Result<Vec<SpilledPoly>> {
++        for (part, file) in self.parts.iter().enumerate() {
++            let values = Column::<F, Coeff>::Spilled(file).load()?.into_owned().values;
++            file.write_at(0, &domain.extended_part_to_quotient_residue(values, part))?;
++        }
++        domain
++            .quotient_piece_weights()
++            .into_iter()
++            .map(|weights| {
++                let mut piece = domain.empty_coeff();
++                for (file, weight) in self.parts.iter().zip(weights) {
++                    Column::Spilled(file).add_scaled_to(&mut piece, weight)?;
++                }
++                f(&piece);
++                SpilledPoly::create(&self.dir, &piece)
++            })
++            .collect()
++    }
++}
++
++/// A column owned by the prover, wherever it lives.
++#[derive(Debug)]
++pub(crate) enum StoredPoly<F, B> {
++    Resident(Polynomial<F, B>),
++    Spilled(SpilledPoly),
++}
++
++impl<F, B> StoredPoly<F, B> {
++    pub(crate) fn column(&self) -> Column<'_, F, B> {
++        match self {
++            Self::Resident(poly) => Column::Resident(poly),
++            Self::Spilled(poly) => Column::Spilled(poly),
++        }
++    }
++}
++
++/// A column of the proving key or of the prover, wherever it lives.
 +#[derive(Debug)]
 +pub(crate) enum Column<'a, F, B> {
 +    Resident(&'a Polynomial<F, B>),
@@ -2660,6 +3127,55 @@ index 0000000..9b542ba
 +            assert_eq!(a, b);
 +            assert_eq!(a[0], start[0] + x * poly[0]);
 +            assert_eq!(a[n..], start[n..]);
++        }
++    }
++
++    #[test]
++    fn spilled_coset_matches_extended_domain() {
++        // Quotient degrees 1, 3 and 5: one, four and eight parts.
++        for j in [2, 4, 6] {
++            let dir = std::env::temp_dir();
++            let domain = EvaluationDomain::<Fr>::new(j, 6);
++            let poly = domain.coeff_from_vec((0..1 << 6).map(|_| Fr::random(OsRng)).collect());
++            let whole = domain.coeff_to_extended(poly.clone());
++            let coset = SpilledCoset::create(&dir, &domain, &poly).unwrap();
++            assert_eq!(coset.load::<Fr>().unwrap().values, whole.values);
++
++            // Windows that wrap at either end, or are narrower than a row of parts, and
++            // the same windows after writing the values a tile at a time.
++            let size = domain.extended_len();
++            let copy = SpilledCoset::zeroed(&dir, &domain).unwrap();
++            for (n, tile) in whole.chunks(11).enumerate() {
++                copy.write_at(n * 11, tile).unwrap();
++            }
++            for (start, halo, wl) in [(0, 0, 1), (0, 9, 30), (5, 2, 3), (size - 4, 3, 21)] {
++                let expected: Vec<_> = (0..wl)
++                    .map(|i| whole[(size + start - halo + i) % size])
++                    .collect();
++                assert_eq!(coset.window::<Fr>(start, halo, wl).unwrap(), expected);
++                assert_eq!(copy.window::<Fr>(start, halo, wl).unwrap(), expected);
++            }
++
++            // The same quotient as dividing in RAM. These values are not a multiple of
++            // X^n - 1, so nothing about them is special.
++            let values = (0..size).map(|_| Fr::random(OsRng)).collect();
++            let values = Polynomial::<Fr, ExtendedLagrangeCoeff> {
++                values,
++                _marker: PhantomData,
++            };
++            let coset = SpilledCoset::zeroed(&dir, &domain).unwrap();
++            coset.write_at(0, &values).unwrap();
++            let h = domain.extended_to_coeff(domain.divide_by_vanishing_poly(values));
++            let mut seen = vec![];
++            let files = coset
++                .into_quotient_pieces(&domain, |piece| seen.extend_from_slice(piece))
++                .unwrap();
++            assert_eq!(files.len(), j as usize - 1);
++            assert_eq!(seen, h[..files.len() << 6]);
++            for (file, piece) in files.iter().zip(h.chunks(1 << 6)) {
++                let column = Column::<Fr, Coeff>::Spilled(file);
++                assert_eq!(column.load().unwrap().values, piece);
++            }
 +        }
 +    }
 +
