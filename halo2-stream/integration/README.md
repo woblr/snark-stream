@@ -132,8 +132,9 @@ does precisely what it claims, bit-identically.
 But the saving stays ~5 % of the prover peak: the **proving key** (1.7 GB at k=20,
 6.8 GB at k=22 — fixed columns in extended-coset form, `l0/l_last/l_active`,
 permutation cosets) plus the witness and the extended-domain quotient dominate.
-Streaming is ~2× slower (the SRS is re-read per commitment) — the expected
-"trade time for RAM". And it does not meaningfully raise the max k before OOM,
+Streaming was ~2× slower in this run, mostly because the streamed MSM still added to
+projective buckets; with affine additions in batches the two take about the same time
+(see the table under *The proving key*). And it does not meaningfully raise the max k before OOM,
 because the proving key, not the SRS, is the binding wall.
 
 **Honest conclusion:** out-of-core MSM alone does *not* make halo2 bounded-RAM —
@@ -176,8 +177,9 @@ proofs identical and verified:
 
 | k | stock | stream | disk |
 |---|------:|-------:|-----:|
-| 2^20 | 2746 MB, 37 s | 2641 MB, 55 s | **149 MB**, 59 s |
-| 2^21 | 5460 MB, 58 s | 5230 MB, 85 s | **240 MB**, 92 s |
+| 2^20 | 2746 MB, 31 s | 2647 MB, 30 s | **153 MB**, 33 s |
+| 2^21 | 5459 MB, 66 s | 5230 MB, 65 s | **242 MB**, 69 s |
+| 2^22 | 10914 MB, 81 s | 10400 MB, 78 s | **455 MB**, 95 s |
 
 ## Upstream zcash/halo2 (IPA)
 
