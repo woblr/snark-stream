@@ -23,6 +23,9 @@ ark-serialize = "0.5"
 ark-std = "0.5"
 ark-bn254 = "0.5"
 rayon = "1"
+
+# The demo's peak-RSS readout where there is no /proc.
+[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
 # Only the test oracle commits through the real deployed KZG path; the library's

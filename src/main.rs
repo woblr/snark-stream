@@ -14,9 +14,11 @@
 //! is exactly what arkworks' deployed `KZG10::commit` computes (verified
 //! bit-identical in `kzg::tests`), here run with the SRS streamed off disk.
 
+use std::error::Error;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read};
-use std::path::Path;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Instant;
 
 use ark_bn254::{Fr, G1Affine, G1Projective};
@@ -26,132 +28,215 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Compress};
 use snark_stream::kzg::{commit_incore, commit_ooc};
 use snark_stream::msm::{msm_incore, msm_ooc};
 
-fn rss_mb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|kb| kb.parse::<u64>().ok())
-        })
-        .map_or(0, |kb| kb / 1024)
+const USAGE: &str = "usage: snark-stream gen|incore|ooc|kzgincore|kzgooc [log_n] [dir] [block]
+  log_n  log2 of the MSM size, 0..=40 (default 20)
+  dir    where the bases and scalars live (default /var/tmp)
+  block  points per streamed block, ooc modes only (default 16384)";
+
+/// Peak resident set in MB, or `None` where the platform does not expose it.
+#[cfg(target_os = "linux")]
+fn peak_rss_mb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024)
 }
 
-fn fingerprint(q: &G1Projective) -> String {
-    fingerprint_affine(&q.into_affine())
+#[cfg(target_os = "macos")]
+fn peak_rss_mb() -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `usage` is valid for writes, and is only read once getrusage reports
+    // success, which means it filled the struct in.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return None;
+        }
+        usage.assume_init()
+    };
+    // macOS reports ru_maxrss in bytes.
+    Some(usage.ru_maxrss as u64 / (1024 * 1024))
 }
 
-fn fingerprint_affine(q: &G1Affine) -> String {
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peak_rss_mb() -> Option<u64> {
+    None
+}
+
+fn fingerprint(q: &G1Affine) -> String {
     let mut bytes = Vec::new();
-    q.serialize_compressed(&mut bytes).unwrap();
+    q.serialize_compressed(&mut bytes)
+        .expect("serializing into a Vec cannot fail");
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-fn base_path(dir: &str) -> std::path::PathBuf {
-    Path::new(dir).join("ss_bases.bin")
+fn base_path(dir: &Path) -> PathBuf {
+    dir.join("ss_bases.bin")
 }
-fn scalar_path(dir: &str) -> std::path::PathBuf {
-    Path::new(dir).join("ss_scalars.bin")
+fn scalar_path(dir: &Path) -> PathBuf {
+    dir.join("ss_scalars.bin")
 }
 
 // Stream-write the files so generation itself stays O(1) in memory: bases are
 // g, 2g, 3g, ... (distinct valid points, one addition each); scalars are 1, 2, 3, ...
-fn gen(log_n: usize, dir: &str) {
-    let n = 1usize << log_n;
+// Points are normalized a chunk at a time, sharing one field inversion per chunk.
+fn gen(n: usize, dir: &Path) -> Result<(), Box<dyn Error>> {
+    const CHUNK: usize = 1 << 12;
     let g = G1Affine::generator();
     let mut acc = G1Projective::from(g);
-    let mut bw = BufWriter::new(File::create(base_path(dir)).unwrap());
-    let mut sw = BufWriter::new(File::create(scalar_path(dir)).unwrap());
-    for i in 0..n {
-        acc.into_affine().serialize_uncompressed(&mut bw).unwrap();
-        Fr::from(i as u64 + 1)
-            .serialize_uncompressed(&mut sw)
-            .unwrap();
-        acc += g;
+    let mut bw = BufWriter::new(File::create(base_path(dir))?);
+    let mut sw = BufWriter::new(File::create(scalar_path(dir))?);
+    let mut chunk = Vec::with_capacity(CHUNK);
+    let mut done = 0;
+    while done < n {
+        let this = CHUNK.min(n - done);
+        chunk.clear();
+        for i in done..done + this {
+            chunk.push(acc);
+            acc += g;
+            Fr::from(i as u64 + 1).serialize_uncompressed(&mut sw)?;
+        }
+        for p in G1Projective::normalize_batch(&chunk) {
+            p.serialize_uncompressed(&mut bw)?;
+        }
+        done += this;
     }
-    println!("gen: wrote {n} bases + scalars to {dir}");
+    // Dropping a BufWriter swallows a failed final write (a full disk, say).
+    bw.flush()?;
+    sw.flush()?;
+    println!("gen: wrote {n} bases + scalars to {}", dir.display());
+    Ok(())
 }
 
-fn read_points(path: &Path, n: usize) -> Vec<G1Affine> {
-    let mut r = BufReader::new(File::open(path).unwrap());
-    let sz = G1Affine::generator().serialized_size(Compress::No);
+fn read_records<T: CanonicalDeserialize>(
+    path: &Path,
+    n: usize,
+    size: usize,
+) -> Result<Vec<T>, Box<dyn Error>> {
+    let mut r = BufReader::new(File::open(path)?);
     let mut out = Vec::with_capacity(n);
-    let mut buf = vec![0u8; sz];
+    let mut buf = vec![0u8; size];
     for _ in 0..n {
-        r.read_exact(&mut buf).unwrap();
-        out.push(G1Affine::deserialize_uncompressed_unchecked(&buf[..]).unwrap());
+        r.read_exact(&mut buf)?;
+        out.push(T::deserialize_uncompressed_unchecked(&buf[..])?);
     }
-    out
+    Ok(out)
 }
 
-fn read_scalars(path: &Path, n: usize) -> Vec<Fr> {
-    let mut r = BufReader::new(File::open(path).unwrap());
-    let sz = Fr::from(0u64).serialized_size(Compress::No);
-    let mut out = Vec::with_capacity(n);
-    let mut buf = vec![0u8; sz];
-    for _ in 0..n {
-        r.read_exact(&mut buf).unwrap();
-        out.push(Fr::deserialize_uncompressed_unchecked(&buf[..]).unwrap());
-    }
-    out
+fn read_inputs(dir: &Path, n: usize) -> Result<(Vec<G1Affine>, Vec<Fr>), Box<dyn Error>> {
+    let base_sz = G1Affine::generator().serialized_size(Compress::No);
+    let scalar_sz = Fr::from(0u64).serialized_size(Compress::No);
+    Ok((
+        read_records(&base_path(dir), n, base_sz)?,
+        read_records(&scalar_path(dir), n, scalar_sz)?,
+    ))
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mode = args.get(1).map_or("", String::as_str);
-    let log_n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
-    let dir = args.get(3).map_or("/var/tmp", String::as_str);
+#[derive(Clone, Copy)]
+enum Mode {
+    Gen,
+    Incore,
+    Ooc,
+    KzgIncore,
+    KzgOoc,
+}
+
+struct Args {
+    mode: Mode,
+    log_n: u32,
+    dir: PathBuf,
+    block: usize,
+}
+
+/// Absent arguments take their defaults; malformed ones are an error, never
+/// silently replaced (a mistyped size would otherwise run a different benchmark).
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mode = match args.first().map(String::as_str) {
+        Some("gen") => Mode::Gen,
+        Some("incore") => Mode::Incore,
+        Some("ooc") => Mode::Ooc,
+        Some("kzgincore") => Mode::KzgIncore,
+        Some("kzgooc") => Mode::KzgOoc,
+        Some(other) => return Err(format!("unknown mode {other:?}")),
+        None => return Err("missing mode".into()),
+    };
+    let log_n = match args.get(1) {
+        None => 20,
+        Some(s) => s
+            .parse()
+            .ok()
+            .filter(|&k| k <= 40)
+            .ok_or_else(|| format!("log_n must be an integer in 0..=40, got {s:?}"))?,
+    };
+    let dir = args.get(2).map_or("/var/tmp", String::as_str).into();
+    let block = match (mode, args.get(3)) {
+        (_, None) => 1 << 14,
+        (Mode::Ooc | Mode::KzgOoc, Some(s)) => s
+            .parse()
+            .ok()
+            .filter(|&b| b > 0)
+            .ok_or_else(|| format!("block must be a positive integer, got {s:?}"))?,
+        (_, Some(_)) => return Err("block only applies to ooc and kzgooc".into()),
+    };
+    if let Some(extra) = args.get(4) {
+        return Err(format!("unexpected argument {extra:?}"));
+    }
+    Ok(Args {
+        mode,
+        log_n,
+        dir,
+        block,
+    })
+}
+
+fn run(args: &Args) -> Result<(), Box<dyn Error>> {
+    let (dir, log_n) = (args.dir.as_path(), args.log_n);
     let n = 1usize << log_n;
-
-    match mode {
-        "gen" => gen(log_n, dir),
-        "incore" => {
-            let t = Instant::now();
-            let bases = read_points(&base_path(dir), n);
-            let scalars = read_scalars(&scalar_path(dir), n);
-            let q = msm_incore(&bases, &scalars);
-            println!(
-                "incore  n=2^{log_n}  time={:.2}s  peakRSS={} MB  result={}",
-                t.elapsed().as_secs_f64(),
-                rss_mb(),
-                fingerprint(&q)
-            );
+    let t = Instant::now();
+    let ooc = |f: fn(&Path, &Path, usize, usize) -> io::Result<G1Affine>| {
+        f(&base_path(dir), &scalar_path(dir), n, args.block)
+    };
+    let (label, size, out, point) = match args.mode {
+        Mode::Gen => return gen(n, dir),
+        Mode::Incore => {
+            let (bases, scalars) = read_inputs(dir, n)?;
+            let q = msm_incore(&bases, &scalars).into_affine();
+            ("incore  n", format!("2^{log_n}"), "result", q)
         }
-        "ooc" => {
-            let block: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1 << 14);
-            let t = Instant::now();
-            let q = msm_ooc(&base_path(dir), &scalar_path(dir), n, block).expect("msm_ooc");
-            println!(
-                "ooc     n=2^{log_n}  time={:.2}s  peakRSS={} MB  result={}",
-                t.elapsed().as_secs_f64(),
-                rss_mb(),
-                fingerprint(&q)
-            );
+        Mode::Ooc => {
+            let q = ooc(|b, s, n, block| Ok(msm_ooc(b, s, n, block)?.into_affine()))?;
+            ("ooc     n", format!("2^{log_n}"), "result", q)
         }
-        "kzgincore" => {
-            let t = Instant::now();
-            let srs = read_points(&base_path(dir), n);
-            let coeffs = read_scalars(&scalar_path(dir), n);
+        Mode::KzgIncore => {
+            let (srs, coeffs) = read_inputs(dir, n)?;
             let c = commit_incore(&srs, &coeffs);
-            println!(
-                "kzgincore  deg=2^{log_n}-1  time={:.2}s  peakRSS={} MB  commit={}",
-                t.elapsed().as_secs_f64(),
-                rss_mb(),
-                fingerprint_affine(&c)
-            );
+            ("kzgincore  deg", format!("2^{log_n}-1"), "commit", c)
         }
-        "kzgooc" => {
-            let block: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1 << 14);
-            let t = Instant::now();
-            let c = commit_ooc(&base_path(dir), &scalar_path(dir), n, block).expect("commit_ooc");
-            println!(
-                "kzgooc     deg=2^{log_n}-1  time={:.2}s  peakRSS={} MB  commit={}",
-                t.elapsed().as_secs_f64(),
-                rss_mb(),
-                fingerprint_affine(&c)
-            );
+        Mode::KzgOoc => {
+            let c = ooc(commit_ooc)?;
+            ("kzgooc     deg", format!("2^{log_n}-1"), "commit", c)
         }
-        _ => eprintln!("usage: gen|incore|ooc|kzgincore|kzgooc <log_n> <dir> [block]"),
+    };
+    println!(
+        "{label}={size}  time={:.2}s  peakRSS={} MB  {out}={}",
+        t.elapsed().as_secs_f64(),
+        peak_rss_mb().map_or("?".into(), |mb| mb.to_string()),
+        fingerprint(&point)
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(&args) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("error: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = run(&args) {
+        eprintln!("error: {e} (inputs in {})", args.dir.display());
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
