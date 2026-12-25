@@ -61,7 +61,7 @@ BIN=./target/release/ooc-demo
 $BIN gen 20 /var/tmp            # trusted setup + keygen; SRS + pk to disk
 $BIN prove stock  /var/tmp      # prove with the SRS loaded into RAM (stock halo2)
 $BIN prove stream /var/tmp      # prove with the SRS streamed from disk
-$BIN prove disk   /var/tmp      # as stream, with the proving key on disk too
+$BIN prove disk   /var/tmp      # as stream, with the key and the prover's polynomials on disk too
 
 # Quotient: prove a circuit; the prover recomputes the quotient out-of-core
 # (tiled, windowed) and asserts it byte-identical to in-core, then verifies.
@@ -158,20 +158,26 @@ them at a time with an FFT of size `2^k`, and `X^n - 1` and `X^n` are constant o
 so dividing, interpolating and recombining the pieces of `h` are column-sized steps too
 (`SpilledCoset` in `poly/spilled.rs`).
 
+The prover's own polynomials (witness, instance, lookup, shuffle and permutation products,
+the random blinding polynomial) go to the same directory once committed, and are read back
+a column at a time (`StoredPoly`). `pk_read` and `pk_read_spilled` no longer rebuild the
+fixed columns and copy constraints of the circuit to learn its constraint system: only its
+selectors are collected.
+
 Three changes apply to every key. Witness and fixed cells are stored as one field
 element, and two only in columns that hold fractions, instead of as `Assigned` values.
 SHPLONK and GWC accumulate each linear combination, and divide it, in place rather than
 cloning all the opened polynomials first. An in-core quotient is split into its pieces
-without a second full copy. `provespill <k> <circuit>` proves a circuit
-with the key in RAM and on disk and checks that the proofs are the same.
+without a second full copy. `provespill <k> <circuit>` proves a circuit with the key in
+RAM and on disk and checks that the proofs are the same.
 
 Peak RSS and proving time on GitHub's 4-core runners (*Memory budget* workflow), all
 proofs identical and verified:
 
 | k | stock | stream | disk |
 |---|------:|-------:|-----:|
-| 2^20 | 2747 MB, 33 s | 2645 MB, 47 s | **309 MB**, 46 s |
-| 2^21 | 5460 MB, 48 s | 5230 MB, 70 s | **560 MB**, 76 s |
+| 2^20 | 2746 MB, 37 s | 2641 MB, 55 s | **149 MB**, 59 s |
+| 2^21 | 5460 MB, 58 s | 5230 MB, 85 s | **240 MB**, 92 s |
 
 ## Upstream zcash/halo2 (IPA)
 

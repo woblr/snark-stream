@@ -118,20 +118,23 @@ themselves, is needed a column at a time. `ProvingKey::read_spilled` sends all o
 straight from the key file to scratch files. The opening matters as much: stock SHPLONK
 clones every polynomial it opens before combining them, so here it adds them up in place
 instead, reading the ones on disk in chunks. And a witness cell now takes one field
-element rather than a 72-byte fraction plus a copy of its denominator. The quotient polynomial never exists in RAM either: the extended
-domain is a union of cosets of the `2^k` domain, so it is evaluated, divided and split into
-its pieces with FFTs the size of one column. On the same circuit, on GitHub's 4-core
-runners:
+element rather than a 72-byte fraction plus a copy of its denominator.
 
-| k | all in RAM | SRS on disk | SRS + proving key + quotient on disk | proof |
-|---|-----------:|------------:|-------------------------------------:|-------|
-| 2^20 | 2747 MB | 2645 MB | **309 MB** | identical, all verify |
-| 2^21 | 5460 MB | 5230 MB | **560 MB** | identical, all verify |
+The quotient polynomial never exists in RAM either: the extended domain is a union of
+cosets of the `2^k` domain, so it is evaluated, divided and split into its pieces with FFTs
+the size of one column. And the prover's own polynomials, the witness included, go to disk
+as soon as they are committed. On the same circuit, on GitHub's 4-core runners:
 
-That is about a ninth of the RAM for the whole prover, for about 1.5× the time, nearly all of
-it spent re-reading the SRS. What is left is still `O(2^k)`: the witness and the prover's
-other column polynomials, about nine columns at the peak, so the prover is much smaller
-but not yet bounded. Details and reproduction in
+| k | all in RAM | SRS on disk | everything on disk | proof |
+|---|-----------:|------------:|-------------------:|-------|
+| 2^20 | 2746 MB | 2641 MB | **149 MB** | identical, all verify |
+| 2^21 | 5460 MB | 5230 MB | **240 MB** | identical, all verify |
+
+That is about 1/20 of the RAM for the whole prover, for about 1.6× the time, most of it
+spent re-reading the SRS. The peak is now the witness while the circuit assigns it: this
+circuit's three advice columns, plus the layouter's bookkeeping. The later phases hold at
+most 3.5 columns here (a lookup or shuffle also loads the ones its expressions query). A
+column is still `O(2^k)`, so the prover is far smaller but not bounded. Details and reproduction in
 [`halo2-stream/integration`](halo2-stream/integration).
 
 ## The quotient's buffers, out of core
