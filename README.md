@@ -6,7 +6,7 @@
 commitments a SNARK prover is built on against a base set far larger than RAM, in
 a fixed small memory budget, by streaming the bases through fast storage.
 
-> A research artifact, and the sibling of [zk-stream](../zk-stream) (the STARK
+> A research artifact, and the sibling of [stark-stream](https://github.com/woblr/stark-stream) (the STARK
 > side). Same thesis — a prover's RAM is a dial, not a wall — carried into the
 > pairing world. The scope limits are spelled out below; nothing here is a new
 > proof system.
@@ -23,7 +23,7 @@ that is 4–25 GB of bases sitting in RAM. That is the prover's memory wall, and
 is exactly the part that does not need to be resident.
 
 Pippenger's bucket method splits each scalar into `W` windows and routes each base
-into one bucket per window. The buckets — `W · 2^c` points, a few tens of MB,
+into one bucket per window. The buckets — `W · 2^(c-1)` points, a few tens of MB,
 independent of `N` — are the only thing that has to stay hot. The bases pass
 through once. Group addition is abelian, so the order they pass in doesn't change
 the result: the streamed point is *bit-for-bit* the in-core one.
@@ -34,7 +34,7 @@ flowchart LR
         B["bases g, τg, τ²g, …<br/>streamed in fixed blocks"]
     end
     subgraph BUDGET["fixed RAM budget"]
-        K["W · 2^c buckets<br/>~tens of MB, independent of N"]
+        K["W · 2^(c-1) buckets<br/>~tens of MB, independent of N"]
     end
     B ==>|read one block| K
     K ==>|running-sum reduction| R["commitment"]
@@ -59,6 +59,11 @@ A **67-million-point MSM over ~4 GB of bases, computed in 120 MB** — the same
 group element the in-core prover would have produced, verified by running the
 in-core path without a cgroup and matching the fingerprint. The resident set
 tracks the bucket array, not `N`.
+
+These figures predate signed digits, which halved the bucket array, so current
+builds sit lower. On an 8-core Apple Silicon laptop (no cgroup, full-width random
+scalars), the 2^22 streamed MSM went from a 134 MB to an 80 MB peak with the same
+result.
 
 The bucket fill is parallelized across windows (each window owns a disjoint slice
 of the bucket array, so no locks and the result stays bit-identical). It scales to
@@ -212,6 +217,19 @@ fork is vendored at `halo2-zcash/`; patch and steps in
 Every out-of-core path is checked bit-for-bit against an in-core oracle
 (arkworks, or halo2curves `msm_best`) before it counts, and every memory figure is
 measured under an enforced cgroup with swap off. `/var/tmp` is real NVMe.
+
+## Try it
+
+```sh
+cargo test --workspace                          # every path against its in-core oracle
+cargo build --release
+./target/release/snark-stream gen 20 /var/tmp   # 2^20 bases + scalars, ~100 MB
+./target/release/snark-stream incore 20 /var/tmp
+./target/release/snark-stream ooc 20 /var/tmp   # same result, a fraction of the RAM
+```
+
+Scratch files are private to each run and unlinked as soon as they are opened, so
+provers can share a scratch directory and an OOM-killed one leaves nothing behind.
 
 ## License
 

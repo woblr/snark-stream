@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: core and halo2-stream
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Debug build: keeps the overflow checks and debug assertions on.
+      - run: cargo test --workspace --locked
+      - name: Streamed and in-core demo runs agree
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          bin=target/release/snark-stream
+          dir=$(mktemp -d)
+          $bin gen 16 "$dir"
+          for mode in incore ooc kzgincore kzgooc; do $bin $mode 16 "$dir"; done | tee out.txt
+          test "$(sed 's/.*=//' out.txt | sort -u | wc -l)" -eq 1
+
+  halo2-pse:
+    name: halo2-fork (KZG)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: halo2-fork
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: halo2-fork
+      - run: cargo build --release --locked -p ooc-demo
+      - name: Streaming the SRS leaves the proof unchanged
+        run: |
+          set -euo pipefail
+          bin=target/release/ooc-demo
+          dir=$(mktemp -d)
+          $bin gen 14 "$dir"
+          for mode in stock stream; do $bin prove $mode "$dir"; done | tee out.txt
+          test "$(grep -c 'verify=OK' out.txt)" -eq 2
+          test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
+      - name: Out-of-core quotient matches in-core
+        run: |
+          set -euo pipefail
+          export SS_OOC_DIR=$(mktemp -d)
+          for cmd in provecheck provedisk; do
+            for circuit in perm mul lookup shuffle; do
+              for tile in 4 4096; do
+                SS_OOC_TILE=$tile target/release/ooc-demo $cmd 8 $circuit | tee out.txt
+                grep -q 'verify=OK' out.txt
+              done
+            done
+          done
+          target/release/ooc-demo fftcheck 12 "$SS_OOC_DIR" | tee out.txt
+          grep -q 'match=OK' out.txt
+      - name: Provers can share a scratch directory
+        run: |
+          set -euo pipefail
+          export SS_OOC_DIR=$(mktemp -d)
+          pids=()
+          for _ in 1 2 3 4; do target/release/ooc-demo provedisk 10 perm & pids+=($!); done
+          for pid in "${pids[@]}"; do wait "$pid"; done
+          test -z "$(ls -A "$SS_OOC_DIR")"
+
+  halo2-zcash:
+    name: halo2-zcash (IPA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: halo2-zcash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: halo2-zcash
+      - run: SS_CHECK_OOC=1 cargo test --release --locked -p halo2_proofs
