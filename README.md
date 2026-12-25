@@ -11,7 +11,7 @@ a fixed small memory budget, by streaming the bases through fast storage.
 > pairing world. The scope limits are spelled out below; nothing here is a new
 > proof system.
 
-![A terminal recording: under a 512 MB cgroup the in-core KZG commitment is OOM-killed at degree 2^26, while the out-of-core one streams the same 4 GB SRS and produces the identical commitment in 120 MB of RAM](docs/demo.gif)
+![A terminal recording: under a 512 MB cgroup the in-core KZG commitment is OOM-killed at degree 2^26, while the out-of-core one streams the same 4 GB SRS and produces the identical commitment in a fraction of that](docs/msm.gif)
 
 ## Why
 
@@ -53,24 +53,21 @@ A streaming Pippenger MSM over BN254, verified bit-for-bit against arkworks'
 | 2^22 | 256 MB | 1038 MB → **OOM-killed** | **45 MB** | ✓ (fp `a1a1…15d0`) |
 | 2^26 | 512 MB | 15106 MB → **OOM-killed** | **46 MB** | ✓ (fp `1a7b…2379`) |
 
-![Memory comparison: OOM-killed in-core vs 120 MB out-of-core streaming, identical commitment fingerprint](docs/memory-comparison.jpg)
-
 A **67-million-point MSM over ~4 GB of bases, computed in 46 MB** — the same
 group element the in-core prover would have produced, verified by running the
 in-core path without a cgroup and matching the fingerprint. The resident set
 tracks the bucket array, not `N`.
 
 The table is from GitHub's 4-core `ubuntu-latest` runners; reproduce it with
-`scripts/memory-budget.sh 26 512M` or the *Memory budget* workflow. CI repeats the
-2^22 case under 128 MB on every pull request. The recordings and the chart show an
-earlier version, which needed 120 MB at 2^26.
+`scripts/memory-budget.sh 26 512M` or the *Memory budget* workflow, which also makes the
+recordings here. CI repeats the 2^22 case under 128 MB on every pull request.
 
 The bucket fill is parallelized across windows (each window owns a disjoint slice
 of the bucket array, so no locks and the result stays bit-identical). It scales to
 a handful of threads and then flattens: the scatter is bound by memory bandwidth,
 not cores — so the pool is capped rather than grabbing the whole machine.
-Out-of-core is a **memory lever, not a speed one**: streaming is slower than RAM;
-it trades time for the ability to run at all.
+Out-of-core is a **memory lever, not a speed one**: streaming is never
+meant to beat RAM, only to run where RAM runs out.
 
 ## Out-of-core KZG commitment
 
@@ -123,7 +120,13 @@ element rather than a 72-byte fraction plus a copy of its denominator.
 The quotient polynomial never exists in RAM either: the extended domain is a union of
 cosets of the `2^k` domain, so it is evaluated, divided and split into its pieces with FFTs
 the size of one column. And the prover's own polynomials, the witness included, go to disk
-as soon as they are committed. On the same circuit, on GitHub's 4-core runners:
+as soon as they are committed. So a proof that takes 5.4 GB now fits in 512 MB:
+
+![A terminal recording: under a 512 MB cgroup the stock Halo2 prover is OOM-killed at 2^21 rows, while the one with everything on disk finishes and gives the identical proof](docs/prover.gif)
+
+On the same circuit, on GitHub's 4-core runners:
+
+![Bar chart of peak RAM for a whole Halo2 proof: 2,746 MB against 153 MB at 2^20 rows, 5,458 MB against 240 MB at 2^21, 10,912 MB against 455 MB at 2^22](docs/prover-memory.svg)
 
 | k | all in RAM | SRS on disk | everything on disk | same, under a limit | proof |
 |---|-----------:|------------:|-------------------:|--------------------:|-------|
@@ -186,8 +189,6 @@ four constraint kinds. Measured *in isolation* (the quotient alone, under an
 enforced cgroup, swap off, spilling to NVMe — a wide custom-gate circuit at
 `k = 18` with 96 advice columns):
 
-![A terminal recording: under a 1536 MB cgroup the in-core Halo2 quotient is OOM-killed while evaluate_h_ooc_disk spills its cosets to NVMe and finishes in 939 MB, producing the identical quotient fingerprint](docs/qmem-demo.gif)
-
 | quotient | budget | peak RSS | same `h`? |
 |----------|-------:|---------:|:---------:|
 | in-core  | 1536 MB | 2458 MB → **OOM-killed** | ✓ (fp `23dd…fe87`) |
@@ -221,8 +222,8 @@ fork is vendored at `halo2-zcash/`; patch and steps in
   disk-backed MSM are prior art for the idea; the angle here is making the
   *deployed* univariate provers out-of-core without changing protocol, proof, or
   verifier.
-- **A memory lever, not speed.** Streaming is slower than RAM. It matters only
-  when RAM is the thing you don't have — client-side and mobile proving, or
+- **A memory lever, not speed.** Streaming is at best about as fast as RAM. It matters
+  only when RAM is the thing you don't have — client-side and mobile proving, or
   circuits too big for the machine.
 - **The demonstrable artifact is server-side** (big instance, bounded RAM, NVMe,
   cgroup). Mobile flash-spill is the motivation, not something tested here.

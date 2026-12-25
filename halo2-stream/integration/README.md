@@ -105,8 +105,7 @@ $CG $BIN qmem disk  18 96 8192   # -> 939 MB, fingerprint 23dd8f9ed0effe87
 | in-core (`evaluate_h`)            | 1536 MB | 2458 MB → **OOM-killed** | ✓ `23dd…fe87` |
 | disk (`evaluate_h_ooc_disk`)      | 1536 MB | **939 MB** | ✓ `23dd…fe87` |
 
-`qmem-demo.sh` is the exact two-process run captured for the README GIF
-(`docs/qmem-demo.gif`), polling each worker's RSS live. The 939 MB is mostly the
+The 939 MB is mostly the
 resident witness (the advice columns themselves); the
 quotient's *own* allocation falls from ~1.7 GB of extended cosets to one coset plus
 the tile. Inside Halo2's full prover this saving does **not** lower the process peak
