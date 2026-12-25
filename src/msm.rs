@@ -25,9 +25,9 @@ use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 
-use ark_bn254::{Fr, G1Affine, G1Projective};
+use ark_bn254::{Fq, Fr, G1Affine, G1Projective};
 use ark_ec::{AdditiveGroup, AffineRepr, VariableBaseMSM};
-use ark_ff::PrimeField;
+use ark_ff::{batch_inversion, Field, PrimeField};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Compress};
 use ark_std::Zero;
 use rayon::prelude::*;
@@ -59,6 +59,11 @@ fn fill_threads() -> usize {
     cores.clamp(1, 8)
 }
 
+/// Points per affine-addition batch. Every thread holds scratch for one batch, so
+/// this trades memory for sharing the inversion more widely. At `n = 2^20`, `2^14`
+/// took 150 MB of peak RSS against 43 MB here, for about 10% less CPU time.
+const BATCH: usize = 1 << 9;
+
 /// Recode a little-endian `limbs` scalar into `out.len()` signed base-`2^c` digits,
 /// each in `-(2^(c-1) - 1) ..= 2^(c-1)`, with `scalar = Sum_w out[w] * 2^(c*w)`.
 ///
@@ -82,16 +87,113 @@ fn signed_digits(limbs: &[u64], c: usize, out: &mut [i32]) {
     debug_assert_eq!(carry, 0, "windows do not cover the scalar");
 }
 
+/// `out[i] = a + b` for every `(a, b)` in `pairs`, in affine coordinates.
+///
+/// An affine addition needs a field inversion, but a batch shares one (Montgomery's
+/// trick), leaving about 6 multiplications per addition against 11 for adding an
+/// affine point to a projective one.
+fn add_pairs(pairs: &[(G1Affine, G1Affine)], denoms: &mut Vec<Fq>, out: &mut Vec<G1Affine>) {
+    // The slope's denominator. Zero means there is no slope: an operand is the
+    // identity, or the two cancel. `batch_inversion` leaves zeros alone.
+    denoms.clear();
+    denoms.extend(pairs.iter().map(|(a, b)| {
+        if a.infinity || b.infinity {
+            Fq::zero()
+        } else if a.x == b.x {
+            // Doubling if a = b; y + (-y) = 0 if a = -b.
+            a.y + b.y
+        } else {
+            b.x - a.x
+        }
+    }));
+    batch_inversion(denoms);
+    out.clear();
+    out.extend(pairs.iter().zip(denoms.iter()).map(|(&(a, b), inv)| {
+        if a.infinity {
+            return b;
+        }
+        if b.infinity {
+            return a;
+        }
+        if inv.is_zero() {
+            return G1Affine::identity();
+        }
+        let slope = if a.x == b.x {
+            let xx = a.x.square();
+            (xx.double() + xx) * inv
+        } else {
+            (b.y - a.y) * inv
+        };
+        let x = slope.square() - a.x - b.x;
+        G1Affine::new_unchecked(x, slope * (a.x - x) - a.y)
+    }));
+}
+
+/// One window's share of a block: `(bucket, point)` entries and scratch space.
+#[derive(Default)]
+struct WindowBatch {
+    order: Vec<u64>,
+    entries: Vec<(u32, G1Affine)>,
+    pairs: Vec<(G1Affine, G1Affine)>,
+    denoms: Vec<Fq>,
+    sums: Vec<G1Affine>,
+}
+
+impl WindowBatch {
+    /// Add every entry to its bucket. Entries sharing a bucket are first summed
+    /// pairwise, as a tree, so each pass is one large batch and a block whose
+    /// scalars all land in one bucket takes `log` passes rather than `n`.
+    fn add_into(&mut self, buckets: &mut [G1Affine]) {
+        loop {
+            // Entries are grouped by bucket: pair up neighbours, keep odd ones out.
+            self.pairs.clear();
+            let mut i = 0;
+            while i + 1 < self.entries.len() {
+                if self.entries[i].0 == self.entries[i + 1].0 {
+                    self.pairs.push((self.entries[i].1, self.entries[i + 1].1));
+                    i += 1;
+                }
+                i += 1;
+            }
+            if self.pairs.is_empty() {
+                break;
+            }
+            add_pairs(&self.pairs, &mut self.denoms, &mut self.sums);
+            let (mut read, mut write) = (0, 0);
+            let mut sums = self.sums.iter();
+            while read < self.entries.len() {
+                let mut entry = self.entries[read];
+                if self.entries.get(read + 1).is_some_and(|e| e.0 == entry.0) {
+                    entry.1 = *sums.next().expect("one sum per pair");
+                    read += 1;
+                }
+                self.entries[write] = entry;
+                read += 1;
+                write += 1;
+            }
+            self.entries.truncate(write);
+        }
+        self.pairs.clear();
+        self.pairs
+            .extend(self.entries.iter().map(|&(b, p)| (buckets[b as usize], p)));
+        add_pairs(&self.pairs, &mut self.denoms, &mut self.sums);
+        for (&(b, _), sum) in self.entries.iter().zip(&self.sums) {
+            buckets[b as usize] = *sum;
+        }
+    }
+}
+
 /// Every window's Pippenger buckets, the only state an MSM keeps between blocks.
 ///
 /// Digits are signed: negating a curve point is free, so a base with digit `-d`
 /// is subtracted from bucket `d` and only `2^(c-1)` buckets per window are needed
-/// instead of `2^c - 1`. That halves the resident set and the final reduction.
+/// instead of `2^c - 1`. Buckets are affine, which is both smaller and, added in
+/// batches, faster than projective.
 struct Buckets {
     c: usize,
     windows: usize,
     /// `points[w * 2^(c-1) + d - 1]` is window `w`'s bucket for `|digit| = d`.
-    points: Vec<G1Projective>,
+    points: Vec<G1Affine>,
 }
 
 impl Buckets {
@@ -102,13 +204,12 @@ impl Buckets {
         Self {
             c,
             windows,
-            points: vec![G1Projective::zero(); windows << (c - 1)],
+            points: vec![G1Affine::identity(); windows << (c - 1)],
         }
     }
 
     /// Route a block of bases into all windows. Window `w` owns a disjoint slice
-    /// of the bucket array, so the parallel fill needs no locks, and each bucket
-    /// is still filled in input order.
+    /// of the bucket array, so the parallel fill needs no locks.
     fn absorb(&mut self, bases: &[G1Affine], scalars: &[Fr]) {
         let (c, windows) = (self.c, self.windows);
         let mut digits = vec![0i32; scalars.len() * windows];
@@ -120,15 +221,26 @@ impl Buckets {
         self.points
             .par_chunks_mut(1 << (c - 1))
             .enumerate()
-            .for_each(|(w, buckets)| {
-                for (p, digits) in bases.iter().zip(digits.chunks_exact(windows)) {
-                    let d = digits[w];
-                    let slot = d.unsigned_abs() as usize;
-                    match d.signum() {
-                        1 => buckets[slot - 1] += p,
-                        -1 => buckets[slot - 1] -= p,
-                        _ => {}
+            .for_each_init(WindowBatch::default, |batch, (w, buckets)| {
+                // Bounds the per-thread scratch when the caller's block is large.
+                for (bases, digits) in bases.chunks(BATCH).zip(digits.chunks(BATCH * windows)) {
+                    // Sort (bucket, index) keys rather than the points themselves.
+                    batch.order.clear();
+                    for (i, digits) in digits.chunks_exact(windows).enumerate() {
+                        if digits[w] != 0 {
+                            let bucket = u64::from(digits[w].unsigned_abs() - 1);
+                            batch.order.push(bucket << 32 | i as u64);
+                        }
                     }
+                    batch.order.sort_unstable();
+                    batch.entries.clear();
+                    batch.entries.extend(batch.order.iter().map(|&key| {
+                        let i = key as u32 as usize;
+                        let p = bases[i];
+                        let p = if digits[i * windows + w] < 0 { -p } else { p };
+                        ((key >> 32) as u32, p)
+                    }));
+                    batch.add_into(buckets);
                 }
             });
     }
@@ -285,7 +397,6 @@ fn decode<T: CanonicalDeserialize + Send>(buf: &[u8], size: usize) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_ff::Field;
     use ark_std::UniformRand;
 
     // M1 correctness: the bucketed Pippenger must equal the arkworks oracle.
@@ -389,5 +500,25 @@ mod tests {
         assert!(msm_ooc(&bp, &sp, 4, 1 << 40).is_ok());
         std::fs::remove_file(&bp).ok();
         std::fs::remove_file(&sp).ok();
+    }
+
+    // Skewed witnesses (columns of 0s and 1s) put a whole block in one bucket, and
+    // P, P, -P, -P bases make the pairwise sums double and cancel.
+    #[test]
+    fn skewed_inputs_match_arkworks() {
+        let mut rng = ark_std::test_rng();
+        let n = 1000;
+        let g = G1Affine::generator();
+        let random: Vec<G1Affine> = (0..n).map(|_| G1Affine::rand(&mut rng)).collect();
+        let cancelling = (0..n).map(|i| if i % 4 < 2 { g } else { -g }).collect();
+        let ones = vec![Fr::from(1u64); n];
+        let mixed: Vec<Fr> = (0..n)
+            .map(|i| [Fr::from(1u64), -Fr::from(1u64), Fr::from(0u64)][i % 3])
+            .collect();
+        for bases in [random, cancelling, vec![g; n]] {
+            for scalars in [&ones, &mixed] {
+                assert_eq!(msm_pippenger(&bases, scalars), msm_incore(&bases, scalars));
+            }
+        }
     }
 }

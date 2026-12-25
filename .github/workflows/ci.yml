@@ -37,6 +37,9 @@ jobs:
           for mode in incore ooc kzgincore kzgooc; do $bin $mode 16 "$dir"; done | tee out.txt
           test "$(sed 's/.*=//' out.txt | sort -u | wc -l)" -eq 1
 
+      - name: Streamed MSM fits a budget the in-core one does not
+        run: scripts/memory-budget.sh 22 128M
+
   halo2-pse:
     name: halo2-fork (KZG)
     runs-on: ubuntu-latest

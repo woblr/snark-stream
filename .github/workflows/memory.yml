@@ -1,0 +1,27 @@
+# On-demand run of the README's memory table at any size.
+name: Memory budget
+
+on:
+  workflow_dispatch:
+    inputs:
+      log_n:
+        description: log2 of the MSM size
+        default: "26"
+      budget:
+        description: Memory limit (systemd MemoryMax)
+        default: 512M
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      LOG_N: ${{ inputs.log_n }}
+      BUDGET: ${{ inputs.budget }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - run: scripts/memory-budget.sh "$LOG_N" "$BUDGET"
