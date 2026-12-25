@@ -699,7 +699,7 @@ impl<C: CurveAffine> Evaluator<C> {
     /// to scratch files one at a time and read back a window per tile, and the output
     /// `values` accumulator is streamed to disk a tile at a time. So in-core
     /// `evaluate_h` holds every fresh coset *plus* the whole accumulator resident at
-    /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one coset during
+    /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one column during
     /// the spill phase and `O(tile)` per thread during the evaluation. The proving-key
     /// cosets (`fixed_cosets`, `l0/l_last/l_active`, `permutation.cosets`) are read a
     /// window at a time too, from RAM or from disk ([`ProvingKey::spill`]).

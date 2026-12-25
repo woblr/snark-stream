@@ -84,7 +84,7 @@ SS_OOC_TILE=4 $BIN provedisk 8 lookup
 
 `evaluate_h_ooc` still materialises the cosets in RAM; `evaluate_h_ooc_disk` (same
 patch) spills each fresh coset to a scratch file one at a time, reads back a window
-per tile, and streams the accumulator to disk — so it holds at most one coset plus
+per tile, and streams the accumulator to disk — so it holds at most one column plus
 an `O(tile)` window, never the whole extended domain. `qmem` runs the quotient *in
 isolation* (a wide custom-gate circuit, advice filled with pseudo-random values — a
 memory benchmark, not a valid proof) so its peak RSS is the quotient's alone:
@@ -152,10 +152,17 @@ all of them to scratch files; `ProvingKey::read_spilled` (`pk_read_spilled` in
 `evaluate_h_ooc_disk` on its own, with tiles evaluated in parallel. Such a key cannot be
 serialized, and the in-core evaluators refuse it.
 
+The quotient itself stays on disk as well. The extended domain is a union of
+`2^(extended_k - k)` cosets of the `2^k` domain. Each column is evaluated over one of
+them at a time with an FFT of size `2^k`, and `X^n - 1` and `X^n` are constant on each,
+so dividing, interpolating and recombining the pieces of `h` are column-sized steps too
+(`SpilledCoset` in `poly/spilled.rs`).
+
 Three changes apply to every key. Witness and fixed cells are stored as one field
-element, and two only in columns that hold fractions, instead of as `Assigned` values. SHPLONK and GWC accumulate each linear combination in
-place rather than cloning all the opened polynomials first, and the quotient is split
-into its pieces without a second full copy. `provespill <k> <circuit>` proves a circuit
+element, and two only in columns that hold fractions, instead of as `Assigned` values.
+SHPLONK and GWC accumulate each linear combination, and divide it, in place rather than
+cloning all the opened polynomials first. An in-core quotient is split into its pieces
+without a second full copy. `provespill <k> <circuit>` proves a circuit
 with the key in RAM and on disk and checks that the proofs are the same.
 
 Peak RSS and proving time on GitHub's 4-core runners (*Memory budget* workflow), all
@@ -163,8 +170,8 @@ proofs identical and verified:
 
 | k | stock | stream | disk |
 |---|------:|-------:|-----:|
-| 2^20 | 2747 MB, 22 s | 2643 MB, 31 s | **405 MB**, 34 s |
-| 2^21 | 5460 MB, 71 s | 5232 MB, 107 s | **752 MB**, 111 s |
+| 2^20 | 2747 MB, 33 s | 2645 MB, 47 s | **309 MB**, 46 s |
+| 2^21 | 5460 MB, 48 s | 5230 MB, 70 s | **560 MB**, 76 s |
 
 ## Upstream zcash/halo2 (IPA)
 

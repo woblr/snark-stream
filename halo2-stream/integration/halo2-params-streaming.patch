@@ -299,7 +299,7 @@ index b98da02..07b1eeb 100644
      }
  
 diff --git a/halo2_backend/src/plonk/evaluation.rs b/halo2_backend/src/plonk/evaluation.rs
-index 9e6dc0b..5315d5f 100644
+index 9e6dc0b..c84a380 100644
 --- a/halo2_backend/src/plonk/evaluation.rs
 +++ b/halo2_backend/src/plonk/evaluation.rs
 @@ -7,6 +7,7 @@ use crate::plonk::{
@@ -714,7 +714,7 @@ index 9e6dc0b..5315d5f 100644
 +    /// to scratch files one at a time and read back a window per tile, and the output
 +    /// `values` accumulator is streamed to disk a tile at a time. So in-core
 +    /// `evaluate_h` holds every fresh coset *plus* the whole accumulator resident at
-+    /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one coset during
++    /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one column during
 +    /// the spill phase and `O(tile)` per thread during the evaluation. The proving-key
 +    /// cosets (`fixed_cosets`, `l0/l_last/l_active`, `permutation.cosets`) are read a
 +    /// window at a time too, from RAM or from disk ([`ProvingKey::spill`]).

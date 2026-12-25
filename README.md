@@ -118,17 +118,20 @@ themselves, is needed a column at a time. `ProvingKey::read_spilled` sends all o
 straight from the key file to scratch files. The opening matters as much: stock SHPLONK
 clones every polynomial it opens before combining them, so here it adds them up in place
 instead, reading the ones on disk in chunks. And a witness cell now takes one field
-element rather than a 72-byte fraction plus a copy of its denominator. On the same circuit, on GitHub's 4-core
+element rather than a 72-byte fraction plus a copy of its denominator. The quotient polynomial never exists in RAM either: the extended
+domain is a union of cosets of the `2^k` domain, so it is evaluated, divided and split into
+its pieces with FFTs the size of one column. On the same circuit, on GitHub's 4-core
 runners:
 
-| k | all in RAM | SRS on disk | SRS + proving key on disk | proof |
-|---|-----------:|------------:|--------------------------:|-------|
-| 2^20 | 2747 MB | 2643 MB | **405 MB** | identical, all verify |
-| 2^21 | 5460 MB | 5232 MB | **752 MB** | identical, all verify |
+| k | all in RAM | SRS on disk | SRS + proving key + quotient on disk | proof |
+|---|-----------:|------------:|-------------------------------------:|-------|
+| 2^20 | 2747 MB | 2645 MB | **309 MB** | identical, all verify |
+| 2^21 | 5460 MB | 5230 MB | **560 MB** | identical, all verify |
 
-That is about a seventh of the RAM for the whole prover, for about 1.5× the time, nearly all of
-it spent re-reading the SRS. What is left is still `O(2^k)`: the witness and the quotient
-polynomial itself, so the prover is much smaller but not yet bounded. Details and reproduction in
+That is about a ninth of the RAM for the whole prover, for about 1.5× the time, nearly all of
+it spent re-reading the SRS. What is left is still `O(2^k)`: the witness and the prover's
+other column polynomials, about nine columns at the peak, so the prover is much smaller
+but not yet bounded. Details and reproduction in
 [`halo2-stream/integration`](halo2-stream/integration).
 
 ## The quotient's buffers, out of core
@@ -167,7 +170,7 @@ extended coset (advice, instance, the permutation / lookup / shuffle product
 polynomials) to a scratch file one at a time and reads back a window per tile, and
 streams the output accumulator to disk a tile at a time — so where in-core
 `evaluate_h` holds every fresh coset *and* the whole accumulator resident at once,
-this holds at most one coset plus an `O(tile)` window. It is checked byte-for-byte
+this holds at most one column plus an `O(tile)` window. It is checked byte-for-byte
 identical inside the prover (`SS_CHECK_OOC_DISK`), down to a one-row tile, on all
 four constraint kinds. Measured *in isolation* (the quotient alone, under an
 enforced cgroup, swap off, spilling to NVMe — a wide custom-gate circuit at
