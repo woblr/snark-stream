@@ -40,10 +40,10 @@ off, spilling to NVMe:
 
 | MSM | budget | in-core | out-of-core |
 |-----|-------:|--------:|------------:|
-| 2²² | 256 MB | 1038 MB → killed | 99 MB |
-| 2²⁶ | 512 MB | 11.3 GB → killed | 120 MB |
+| 2²² | 256 MB | 1038 MB → killed | 45 MB |
+| 2²⁶ | 512 MB | 15.1 GB → killed | 46 MB |
 
-A 67-million-point MSM over four gigabytes of bases, computed in 120 MB, producing
+A 67-million-point MSM over four gigabytes of bases, computed in 46 MB, producing
 the same commitment the in-core path produces (I checked by running the in-core
 path without the cgroup and matching the fingerprint). A KZG commitment is just
 this MSM against the powers-of-tau, so an out-of-core KZG commitment falls straight
@@ -98,7 +98,7 @@ Out-of-core MSM is a clean, honest win on its own terms — it removes the SRS f
 deployed prover's RAM, bit-identically, without touching the proof or the verifier,
 and the contribution is the engineering, not a new scheme. For provers whose
 memory really is dominated by the bases, or for the standalone MSM/KZG case, that's
-the whole story, and it's a big one: gigabytes down to a flat hundred-odd
+the whole story, and it's a big one: gigabytes down to a flat few dozen
 megabytes.
 
 For making *Halo2 itself* fit in a small budget, the same streaming idea has to
@@ -150,6 +150,20 @@ the same lesson the SRS taught: the streamed buffer is genuinely out of core,
 bit-for-bit, but whether *that* buffer is the wall depends on the prover. The bounded
 number is the quotient computation itself — which is exactly the thing a prover built
 out-of-core from the start gets to keep small.
+
+## Update: the whole prover
+
+The prover described above still kept its proving key and witness in RAM. Both have since
+moved to disk, along with the quotient itself, and that does move the process peak:
+
+| k | everything in RAM | everything on disk |
+|---|------------------:|-------------------:|
+| 2²⁰ | 2746 MB, 31 s | 153 MB, 33 s |
+| 2²¹ | 5459 MB, 66 s | 242 MB, 69 s |
+| 2²² | 10914 MB, 81 s | 455 MB, 95 s |
+
+The proofs are still byte-for-byte those of stock Halo2. What remains grows with the
+circuit: the witness, while the circuit is assigning it.
 
 ---
 
