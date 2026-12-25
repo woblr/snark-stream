@@ -1,69 +1,82 @@
 #!/usr/bin/env bash
-# Real run captured for the README GIF (docs/demo.gif) — nothing is faked; both
-# invocations execute under the same enforced 512 MB cgroup, swap off, against a
-# degree-2^26 SRS (~4 GB of bases) that was streamed to NVMe ahead of time. The
-# RSS lines are polled live from the running process's /proc/<pid>/status.
+# The runs in the README's recordings. Nothing is staged: both provers run under the
+# same memory cgroup with swap off, their RSS is read from /proc while they do, and the
+# result they must reproduce comes from an in-RAM run without the limit. Only the waiting
+# is sped up in the GIFs.
 #
-# Regenerate the GIF:
-#   cargo build --release
-#   ./target/release/snark-stream gen 26 /var/tmp      # ~6 GB of bases + scalars on NVMe
-#   asciinema rec --overwrite -c "bash docs/demo.sh" /tmp/ss.cast
-#   agg --theme github-dark --cols 100 --rows 18 --idle-time-limit 1 \
-#       --speed 2 --last-frame-duration 3 /tmp/ss.cast docs/demo.gif
-set +e
-cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
-BIN=./target/release/snark-stream
-DIR=/var/tmp
-CG="systemd-run --user --scope -q -p MemoryMax=512M -p MemorySwapMax=0 --"
-p() { printf '%s\n' "$*"; }
+#   docs/demo.sh prepare msm|prover <dir>    write the inputs and the reference result
+#   docs/demo.sh show    msm|prover <dir>    the part that is recorded
+#
+# `gh workflow run memory.yml -f record=true` records both on a GitHub runner.
+# Linux with systemd; uses sudo for the cgroup.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+step=${1:?prepare or show} demo=${2:?msm or prover} dir=${3:?directory}
+limit=512M
 
-# Run "$@" under the cgroup in the background, then live-poll the worker's RSS
-# (matched by command tag $tag) into a single updating line until it exits.
-# The cgroup call runs inside a subshell that records its exit code to a file.
-# `exec 2>/dev/null` points the subshell's own stderr at the void, so the "Killed"
-# job-control notice it would print when the OOM-killed worker is reaped is
-# discarded; the worker's real output is captured separately via `>"$out" 2>&1`.
-run_polled() {
-  local tag="$1" label="$2" period="$3"; shift 3
-  local out rcf; out=$(mktemp); rcf=$(mktemp)
-  ( exec 2>/dev/null; $CG "$BIN" "$@" >"$out" 2>&1; echo $? >"$rcf" ) &
-  local job=$!
-  sleep 0.5
-  local bpid; bpid=$(pgrep -n -f "snark-stream $tag")
-  while [ ! -s "$rcf" ]; do
-    local rss; rss=$(awk '/VmRSS/{printf "%d",$2/1024}' "/proc/$bpid/status" 2>/dev/null)
-    printf '\r  %s   RSS=%s MB    ' "$label" "${rss:-..}"
-    sleep "$period"
+case $demo in
+  msm)
+    bin=target/release/snark-stream
+    gen=(gen 26 "$dir") stock=(kzgincore 26 "$dir") disk=(kzgooc 26 "$dir")
+    title="A KZG commitment whose SRS does not fit in RAM: BN254, 2^26 points, 4 GB on disk"
+    stock_is="the usual way: the whole SRS in RAM"
+    disk_is="snark-stream: the SRS streamed from disk"
+    ;;
+  prover)
+    bin=halo2-fork/target/release/ooc-demo
+    gen=(gen 21 "$dir") stock=(prove stock "$dir") disk=(prove disk "$dir")
+    title="A whole Halo2 KZG proof, 2^21 rows"
+    stock_is="stock: everything in RAM"
+    disk_is="snark-stream: SRS, proving key and the prover's polynomials on disk"
+    ;;
+  *) echo "unknown demo $demo" >&2; exit 2 ;;
+esac
+
+result() { grep -oE '(commit|proof)=.*' "$1"; }
+fail() { echo "$*" >&2; exit 1; }
+
+if [ "$step" = prepare ]; then
+  "$bin" "${gen[@]}" && "$bin" "${stock[@]}" | tee "$dir/no-limit.txt"
+  result "$dir/no-limit.txt" >/dev/null || fail "no reference result"
+  exit
+fi
+
+# Run "$@" under the limit, showing its RSS. Output goes to $out, exit code to $rc.
+capped() {
+  local pid rss name=${bin##*/}
+  out=$(mktemp)
+  # The inner shell's stderr hides the notice bash prints when the job is killed.
+  (exec 2>/dev/null
+   sudo systemd-run --scope -q -p MemoryMax=$limit -p MemorySwapMax=0 -- "$bin" "$@" >"$out" 2>&1) &
+  local job=$! start=$SECONDS
+  while kill -0 $job 2>/dev/null; do
+    pid=$(pgrep -n -x "$name")
+    rss=$(awk '/VmRSS/{printf "%d", $2 / 1024}' "/proc/$pid/status" 2>/dev/null)
+    [ -n "$rss" ] && printf '\r    RSS %5s MB   %3d s \033[K' "$rss" $((SECONDS - start))
+    sleep 0.5
   done
-  wait "$job" 2>/dev/null
+  wait $job; rc=$?
   printf '\r\033[K'
-  RUN_OUT="$out"; return "$(cat "$rcf")"
 }
 
-sleep 0.7
-p "# snark-stream: a KZG commitment whose SRS does not fit in the RAM budget."
-p "# BN254, degree 2^26 — 67M points, ~4 GB of bases — under a 512 MB cgroup, swap off."
-p ""
-sleep 1.2
-
-p "\$ # 1) in-core KZG commit (the deployed path) — loads the whole SRS into RAM:"
-sleep 0.4
-p "\$ systemd-run -p MemoryMax=512M -p MemorySwapMax=0 -- snark-stream kzgincore 26"
-sleep 0.4
-run_polled kzgincore "loading SRS into RAM ... climbing toward the 512 MB cap" 0.4 kzgincore 26 "$DIR"
-rc=$?
-[ "$rc" -eq 137 ] && p "  x  Killed — out of memory at 512 MB (the full SRS needs ~11 GB)."
-p ""
-sleep 1.4
-
-p "\$ # 2) out-of-core KZG commit — same commitment, SRS streamed from NVMe:"
-sleep 0.4
-p "\$ systemd-run -p MemoryMax=512M -p MemorySwapMax=0 -- snark-stream kzgooc 26"
-sleep 0.4
-run_polled kzgooc "streaming 67M SRS points through fixed buckets ... RAM stays flat" 1.0 kzgooc 26 "$DIR"
-sed 's/^/  /' "$RUN_OUT"
-sleep 0.6
-p ""
-p "# Same commitment, bit-identical to arkworks KZG10 — 11 GB collapsed to ~120 MB."
-p "# A prover's RAM is a dial, not a wall."
-sleep 2.0
+echo "# $title"
+echo "# Limit: $limit of RAM, no swap"
+echo
+sleep 1.5
+echo "\$ ${bin##*/} ${stock[*]::2}    # $stock_is"
+capped "${stock[@]}"
+[ $rc -eq 137 ] || fail "expected the in-RAM run to be OOM-killed, got $rc: $(cat "$out")"
+echo "  Killed: out of memory at $limit"
+echo
+sleep 1.5
+echo "\$ ${bin##*/} ${disk[*]::2}    # $disk_is"
+capped "${disk[@]}"
+[ $rc -eq 0 ] || fail "the run on disk failed with $rc: $(cat "$out")"
+sed -E 's/  proofLen=[0-9]+//; s/  +/  /g; s/^/  /' "$out"
+echo
+sleep 1
+[ "$(result "$out")" = "$(result "$dir/no-limit.txt")" ] || fail "results differ"
+echo "# The same result as in RAM without a limit, which took"
+echo "# $(grep -oE 'peakRSS=[0-9]+ MB' "$dir/no-limit.txt" | cut -d= -f2):"
+echo "#   $(result "$dir/no-limit.txt")"
+sleep 1
