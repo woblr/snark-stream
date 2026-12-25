@@ -13,14 +13,17 @@ use crate::helpers::{
     polynomial_slice_byte_length, for_each_polynomial, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
     SerdeFormat, SerdePrimeField,
 };
-use crate::plonk::circuit::PinnedConstraintSystem;
+use crate::plonk::circuit::{ExpressionBack, PinnedConstraintSystem};
 use crate::poly::{
+    spilled::{Column, SpilledPoly},
     Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, PinnedEvaluationDomain,
     Polynomial,
 };
 use crate::transcript::{ChallengeScalar, EncodedChallenge, Transcript};
 pub use circuit::{ConstraintSystemBack, QueryBack, VarBack};
 pub(crate) use evaluation::Evaluator;
+use halo2_middleware::circuit::Any;
+use std::borrow::Cow;
 use std::io;
 
 mod circuit;
@@ -275,33 +278,110 @@ pub struct ProvingKey<C: CurveAffine> {
     fixed_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
     permutation: permutation::ProvingKey<C>,
     ev: Evaluator<C>,
-    /// Set when the extended cosets above have been moved to disk and are empty.
-    spilled: Option<std::sync::Arc<evaluation::SpilledCosets>>,
+    /// Set when the polynomials above have been moved to disk and are empty.
+    spilled: Option<std::sync::Arc<evaluation::SpilledKey>>,
 }
 
 impl<C: CurveAffine> ProvingKey<C> {
-    /// Move the extended cosets, the bulk of the key, to scratch files in `dir`. The
-    /// prover then evaluates the quotient from disk; the proof is unchanged. A key
-    /// already on disk is left as it is. Such a key cannot be serialized.
-    pub fn spill_cosets(&mut self, dir: &std::path::Path) -> io::Result<()> {
+    /// Move every polynomial of the key to scratch files in `dir`. The prover then
+    /// reads them from there as it needs them, a column or less at a time; the proof is
+    /// unchanged. A key already on disk is left as it is. Such a key cannot be
+    /// serialized.
+    pub fn spill(&mut self, dir: &std::path::Path) -> io::Result<()> {
         if self.spilled.is_some() {
             return Ok(());
         }
+        fn all<F: PrimeField, B>(
+            dir: &std::path::Path,
+            polys: &[Polynomial<F, B>],
+        ) -> io::Result<Vec<SpilledPoly>> {
+            polys.iter().map(|p| SpilledPoly::create(dir, p)).collect()
+        }
         let mut spilled =
-            evaluation::SpilledCosets::new(dir, &self.l0, &self.l_last, &self.l_active_row)?;
-        for coset in &self.fixed_cosets {
-            spilled.push_fixed(coset)?;
-        }
-        for coset in &self.permutation.cosets {
-            spilled.push_permutation(coset)?;
-        }
+            evaluation::SpilledKey::new(dir, &self.l0, &self.l_last, &self.l_active_row)?;
+        spilled.fixed_values = all(dir, &self.fixed_values)?;
+        spilled.fixed_polys = all(dir, &self.fixed_polys)?;
+        spilled.fixed_cosets = all(dir, &self.fixed_cosets)?;
+        spilled.permutations = all(dir, &self.permutation.permutations)?;
+        spilled.permutation_polys = all(dir, &self.permutation.polys)?;
+        spilled.permutation_cosets = all(dir, &self.permutation.cosets)?;
+
         for coset in [&mut self.l0, &mut self.l_last, &mut self.l_active_row] {
             coset.values = vec![];
         }
+        self.fixed_values = vec![];
+        self.fixed_polys = vec![];
         self.fixed_cosets = vec![];
-        self.permutation.cosets = vec![];
+        self.permutation = permutation::ProvingKey::empty();
         self.spilled = Some(std::sync::Arc::new(spilled));
         Ok(())
+    }
+
+    /// The fixed columns' values.
+    fn fixed_values(&self) -> Vec<Column<'_, C::Scalar, LagrangeCoeff>> {
+        Column::all(
+            &self.fixed_values,
+            self.spilled.as_deref().map(|s| &s.fixed_values),
+        )
+    }
+
+    /// The fixed columns in coefficient form.
+    fn fixed_polys(&self) -> Vec<Column<'_, C::Scalar, Coeff>> {
+        Column::all(
+            &self.fixed_polys,
+            self.spilled.as_deref().map(|s| &s.fixed_polys),
+        )
+    }
+
+    /// The permutation columns' values.
+    fn permutations(&self) -> Vec<Column<'_, C::Scalar, LagrangeCoeff>> {
+        Column::all(
+            &self.permutation.permutations,
+            self.spilled.as_deref().map(|s| &s.permutations),
+        )
+    }
+
+    /// The permutation columns in coefficient form.
+    fn permutation_polys(&self) -> Vec<Column<'_, C::Scalar, Coeff>> {
+        Column::all(
+            &self.permutation.polys,
+            self.spilled.as_deref().map(|s| &s.permutation_polys),
+        )
+    }
+
+    /// The fixed columns for evaluating `expressions`, indexed as usual. From a key on
+    /// disk only the columns the expressions query are read, and the others are empty.
+    fn fixed_values_for(
+        &self,
+        expressions: &[ExpressionBack<C::Scalar>],
+    ) -> io::Result<Cow<'_, [Polynomial<C::Scalar, LagrangeCoeff>]>> {
+        let Some(spilled) = self.spilled.as_deref() else {
+            return Ok(Cow::Borrowed(&self.fixed_values));
+        };
+        let queried = std::cell::RefCell::new(vec![false; spilled.fixed_values.len()]);
+        for expression in expressions {
+            expression.evaluate(
+                &|_| (),
+                &|var| match var {
+                    VarBack::Query(q) if q.column.column_type == Any::Fixed => {
+                        queried.borrow_mut()[q.column.index] = true
+                    }
+                    _ => (),
+                },
+                &|_| (),
+                &|_, _| (),
+                &|_, _| (),
+            );
+        }
+        self.fixed_values()
+            .iter()
+            .zip(queried.into_inner())
+            .map(|(column, queried)| match queried {
+                true => Ok(column.load()?.into_owned()),
+                false => Ok(Polynomial::new_lagrange_from_vec(vec![])),
+            })
+            .collect::<io::Result<Vec<_>>>()
+            .map(Cow::Owned)
     }
 }
 
@@ -348,7 +428,7 @@ where
         if self.spilled.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                "a proving key whose cosets are on disk cannot be serialized",
+                "a proving key that is on disk cannot be serialized",
             ));
         }
         self.vk.write(writer, format)?;
@@ -401,8 +481,8 @@ where
         })
     }
 
-    /// [`Self::read`], with the extended cosets going straight to scratch files in
-    /// `dir` (see [`Self::spill_cosets`]): at most one column of them is ever in RAM.
+    /// [`Self::read`], with every polynomial going straight to a scratch file in `dir`
+    /// (see [`Self::spill`]): at most three of them are ever in RAM.
     pub fn read_spilled<R: io::Read>(
         reader: &mut R,
         format: SerdeFormat,
@@ -414,14 +494,23 @@ where
             let l0 = Polynomial::<C::Scalar, _>::read(reader, format)?;
             let l_last = Polynomial::read(reader, format)?;
             let l_active_row = Polynomial::read(reader, format)?;
-            evaluation::SpilledCosets::new(dir, &l0, &l_last, &l_active_row)?
+            evaluation::SpilledKey::new(dir, &l0, &l_last, &l_active_row)?
         };
-        let fixed_values = read_polynomial_vec(reader, format)?;
-        let fixed_polys = read_polynomial_vec(reader, format)?;
-        for_each_polynomial::<_, C::Scalar, _>(reader, format, |c| spilled.push_fixed(&c))?;
-        let permutation = permutation::ProvingKey::read_spilled(reader, format, |c| {
-            spilled.push_permutation(&c)
-        })?;
+        // In the order `Self::write` puts them.
+        for polys in [
+            &mut spilled.fixed_values,
+            &mut spilled.fixed_polys,
+            &mut spilled.fixed_cosets,
+            &mut spilled.permutations,
+            &mut spilled.permutation_polys,
+            &mut spilled.permutation_cosets,
+        ] {
+            // The basis only matters to the type of the polynomial dropped here.
+            for_each_polynomial::<_, C::Scalar, Coeff>(reader, format, |poly| {
+                polys.push(SpilledPoly::create(dir, &poly)?);
+                Ok(())
+            })?;
+        }
         let ev = Evaluator::new(vk.cs());
         let empty = || Polynomial {
             values: vec![],
@@ -432,10 +521,10 @@ where
             l0: empty(),
             l_last: empty(),
             l_active_row: empty(),
-            fixed_values,
-            fixed_polys,
+            fixed_values: vec![],
+            fixed_polys: vec![],
             fixed_cosets: vec![],
-            permutation,
+            permutation: permutation::ProvingKey::empty(),
             ev,
             spilled: Some(std::sync::Arc::new(spilled)),
         })

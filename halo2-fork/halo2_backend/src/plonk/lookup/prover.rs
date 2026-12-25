@@ -73,7 +73,6 @@ pub(in crate::plonk) fn lookup_commit_permuted<
     domain: &EvaluationDomain<C::Scalar>,
     theta: ChallengeTheta<C>,
     advice_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
-    fixed_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     instance_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     challenges: &'a [C::Scalar],
     mut rng: R,
@@ -85,6 +84,7 @@ where
 {
     // Closure to get values of expressions and compress them
     let compress_expressions = |expressions: &[ExpressionBack<C::Scalar>]| {
+        let fixed_values = pk.fixed_values_for(expressions)?;
         let compressed_expression = expressions
             .iter()
             .map(|expression| {
@@ -92,7 +92,7 @@ where
                     expression,
                     params.n() as usize,
                     1,
-                    fixed_values,
+                    &fixed_values,
                     advice_values,
                     instance_values,
                     challenges,
@@ -101,14 +101,14 @@ where
             .fold(domain.empty_lagrange(), |acc, expression| {
                 acc * *theta + &expression
             });
-        compressed_expression
+        Ok::<_, Error>(compressed_expression)
     };
 
     // Get values of input expressions involved in the lookup and compress them
-    let compressed_input_expression = compress_expressions(&arg.input_expressions);
+    let compressed_input_expression = compress_expressions(&arg.input_expressions)?;
 
     // Get values of table expressions involved in the lookup and compress them
-    let compressed_table_expression = compress_expressions(&arg.table_expressions);
+    let compressed_table_expression = compress_expressions(&arg.table_expressions)?;
 
     // Permute compressed (InputExpression, TableExpression) pair
     let (permuted_input_expression, permuted_table_expression) = permute_expression_pair(
@@ -357,27 +357,27 @@ impl<C: CurveAffine> Evaluated<C> {
             // Open lookup product commitments at x
             .chain(Some(ProverQuery {
                 point: *x,
-                poly: &self.constructed.product_poly,
+                poly: (&self.constructed.product_poly).into(),
             }))
             // Open lookup input commitments at x
             .chain(Some(ProverQuery {
                 point: *x,
-                poly: &self.constructed.permuted_input_poly,
+                poly: (&self.constructed.permuted_input_poly).into(),
             }))
             // Open lookup table commitments at x
             .chain(Some(ProverQuery {
                 point: *x,
-                poly: &self.constructed.permuted_table_poly,
+                poly: (&self.constructed.permuted_table_poly).into(),
             }))
             // Open lookup input commitments at x_inv
             .chain(Some(ProverQuery {
                 point: x_inv,
-                poly: &self.constructed.permuted_input_poly,
+                poly: (&self.constructed.permuted_input_poly).into(),
             }))
             // Open lookup product commitments at x_next
             .chain(Some(ProverQuery {
                 point: x_next,
-                poly: &self.constructed.product_poly,
+                poly: (&self.constructed.product_poly).into(),
             }))
     }
 }

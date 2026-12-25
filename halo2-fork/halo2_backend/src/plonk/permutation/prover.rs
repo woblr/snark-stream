@@ -5,18 +5,21 @@ use group::{
 use halo2_middleware::{ff::PrimeField, zal::impls::PlonkEngine};
 use halo2_middleware::{permutation::ArgumentMid, zal::traits::MsmAccel};
 use rand_core::RngCore;
-use std::iter::{self, ExactSizeIterator};
+use std::{
+    borrow::Cow,
+    iter::{self, ExactSizeIterator},
+};
 
 use crate::{
     arithmetic::{eval_polynomial, parallelize, CurveAffine},
-    plonk::{self, permutation::ProvingKey, ChallengeBeta, ChallengeGamma, ChallengeX, Error},
+    plonk::{self, ChallengeBeta, ChallengeGamma, ChallengeX, Error},
     poly::{
         commitment::{Blind, Params},
         Coeff, LagrangeCoeff, Polynomial, ProverQuery,
     },
     transcript::{EncodedChallenge, TranscriptWrite},
 };
-use halo2_middleware::circuit::Any;
+use halo2_middleware::circuit::{Any, ColumnMid};
 use halo2_middleware::poly::Rotation;
 
 /// Single permutation product polynomial, which has been **committed**.
@@ -63,9 +66,7 @@ pub(in crate::plonk) fn permutation_commit<
     arg: &ArgumentMid,
     params: &P,
     pk: &plonk::ProvingKey<C>,
-    pkey: &ProvingKey<C>,
     advice: &[Polynomial<C::Scalar, LagrangeCoeff>],
-    fixed: &[Polynomial<C::Scalar, LagrangeCoeff>],
     instance: &[Polynomial<C::Scalar, LagrangeCoeff>],
     beta: ChallengeBeta<C>,
     gamma: ChallengeGamma<C>,
@@ -82,6 +83,14 @@ pub(in crate::plonk) fn permutation_commit<
     let chunk_len = pk.vk.cs_degree - 2;
     let blinding_factors = pk.vk.cs.blinding_factors();
 
+    let fixed = pk.fixed_values();
+    // The values of one of the permuted columns, read back if it is on disk.
+    let values_of = |column: ColumnMid| match column.column_type {
+        Any::Advice => Ok(Cow::Borrowed(&advice[column.index])),
+        Any::Fixed => fixed[column.index].load(),
+        Any::Instance => Ok(Cow::Borrowed(&instance[column.index])),
+    };
+
     // Each column gets its own delta power.
     let mut deltaomega = C::Scalar::ONE;
 
@@ -93,7 +102,7 @@ pub(in crate::plonk) fn permutation_commit<
     for (columns, permutations) in arg
         .columns
         .chunks(chunk_len)
-        .zip(pkey.permutations.chunks(chunk_len))
+        .zip(pk.permutations().chunks(chunk_len))
     {
         // Goal is to compute the products of fractions
         //
@@ -107,15 +116,12 @@ pub(in crate::plonk) fn permutation_commit<
 
         // Iterate over each column of the permutation
         for (&column, permuted_column_values) in columns.iter().zip(permutations.iter()) {
-            let values = match column.column_type {
-                Any::Advice => advice,
-                Any::Fixed => fixed,
-                Any::Instance => instance,
-            };
+            let values = values_of(column)?;
+            let permuted_column_values = permuted_column_values.load()?;
             parallelize(&mut modified_values, |modified_values, start| {
                 for ((modified_values, value), permuted_value) in modified_values
                     .iter_mut()
-                    .zip(values[column.index][start..].iter())
+                    .zip(values[start..].iter())
                     .zip(permuted_column_values[start..].iter())
                 {
                     *modified_values *= *beta * permuted_value + *gamma + value;
@@ -130,16 +136,12 @@ pub(in crate::plonk) fn permutation_commit<
         // of the entire fraction by computing the numerators
         for &column in columns.iter() {
             let omega = domain.get_omega();
-            let values = match column.column_type {
-                Any::Advice => advice,
-                Any::Fixed => fixed,
-                Any::Instance => instance,
-            };
+            let values = values_of(column)?;
             parallelize(&mut modified_values, |modified_values, start| {
                 let mut deltaomega = deltaomega * omega.pow_vartime([start as u64, 0, 0, 0]);
                 for (modified_values, value) in modified_values
                     .iter_mut()
-                    .zip(values[column.index][start..].iter())
+                    .zip(values[start..].iter())
                 {
                     // Multiply by p_j(\omega^i) + \delta^j \omega^i \beta
                     *modified_values *= deltaomega * *beta + *gamma + value;
@@ -191,30 +193,6 @@ pub(in crate::plonk) fn permutation_commit<
     }
 
     Ok(Committed { sets })
-}
-
-impl<C: CurveAffine> super::ProvingKey<C> {
-    pub(in crate::plonk) fn open(
-        &self,
-        x: ChallengeX<C>,
-    ) -> impl Iterator<Item = ProverQuery<'_, C>> + Clone {
-        self.polys
-            .iter()
-            .map(move |poly| ProverQuery { point: *x, poly })
-    }
-
-    pub(in crate::plonk) fn evaluate<E: EncodedChallenge<C>, T: TranscriptWrite<C, E>>(
-        &self,
-        x: ChallengeX<C>,
-        transcript: &mut T,
-    ) -> Result<(), Error> {
-        // Hash permutation evals
-        for eval in self.polys.iter().map(|poly| eval_polynomial(poly, *x)) {
-            transcript.write_scalar(eval)?;
-        }
-
-        Ok(())
-    }
 }
 
 impl<C: CurveAffine> Committed<C> {
@@ -283,11 +261,11 @@ impl<C: CurveAffine> Evaluated<C> {
                     // Open permutation product commitments at x and \omega x
                     .chain(Some(ProverQuery {
                         point: *x,
-                        poly: &set.permutation_product_poly,
+                        poly: (&set.permutation_product_poly).into(),
                     }))
                     .chain(Some(ProverQuery {
                         point: x_next,
-                        poly: &set.permutation_product_poly,
+                        poly: (&set.permutation_product_poly).into(),
                     }))
             }))
             // Open it at \omega^{last} x for all but the last set. This rotation is only
@@ -302,7 +280,7 @@ impl<C: CurveAffine> Evaluated<C> {
                     .flat_map(move |set| {
                         Some(ProverQuery {
                             point: x_last,
-                            poly: &set.permutation_product_poly,
+                            poly: (&set.permutation_product_poly).into(),
                         })
                     }),
             )

@@ -24,54 +24,55 @@ use std::io;
 use std::marker::PhantomData;
 use std::ops::MulAssign;
 
-fn div_by_vanishing<F: Field>(poly: Polynomial<F, Coeff>, roots: &[F]) -> Vec<F> {
-    let poly = roots
+fn div_by_vanishing<F: Field>(poly: Vec<F>, roots: &[F]) -> Vec<F> {
+    roots
         .iter()
-        .fold(poly.values, |poly, point| kate_division(&poly, *point));
+        .fold(poly, |poly, point| kate_division(&poly, *point))
+}
 
-    poly
+/// `acc += scale * poly`
+fn add_scaled<F: Field>(acc: &mut [F], poly: &[F], scale: F) {
+    parallelize(acc, |acc, start| {
+        for (acc, value) in acc.iter_mut().zip(poly[start.min(poly.len())..].iter()) {
+            *acc += scale * value;
+        }
+    });
 }
 
 struct CommitmentExtension<'a, C: CurveAffine> {
     commitment: Commitment<C::Scalar, PolynomialPointer<'a, C>>,
-    low_degree_equivalent: Polynomial<C::Scalar, Coeff>,
+    low_degree_equivalent: Vec<C::Scalar>,
 }
 
 impl<'a, C: CurveAffine> Commitment<C::Scalar, PolynomialPointer<'a, C>> {
     fn extend(&self, points: &[C::Scalar]) -> CommitmentExtension<'a, C> {
-        let poly = lagrange_interpolate(points, &self.evals()[..]);
-
-        let low_degree_equivalent = Polynomial {
-            values: poly,
-            _marker: PhantomData,
-        };
-
         CommitmentExtension {
             commitment: self.clone(),
-            low_degree_equivalent,
+            low_degree_equivalent: lagrange_interpolate(points, &self.evals()[..]),
         }
     }
 }
 
 impl<'a, C: CurveAffine> CommitmentExtension<'a, C> {
-    fn linearisation_contribution(&self, u: C::Scalar) -> Polynomial<C::Scalar, Coeff> {
-        let p_x = self.commitment.get().poly;
-        let r_eval = eval_polynomial(&self.low_degree_equivalent.values[..], u);
-        p_x - r_eval
+    /// `acc += scale * (P(X) - R(u))`
+    fn add_linearisation_contribution(
+        &self,
+        acc: &mut [C::Scalar],
+        scale: C::Scalar,
+        u: C::Scalar,
+    ) -> io::Result<()> {
+        self.commitment.get().poly.add_scaled_to(acc, scale)?;
+        acc[0] -= scale * eval_polynomial(&self.low_degree_equivalent, u);
+        Ok(())
     }
 
-    fn quotient_contribution(&self) -> Polynomial<C::Scalar, Coeff> {
-        let len = self.low_degree_equivalent.len();
-        let mut p_x = self.commitment.get().poly.clone();
-        parallelize(&mut p_x.values[0..len], |lhs, start| {
-            for (lhs, rhs) in lhs
-                .iter_mut()
-                .zip(self.low_degree_equivalent.values[start..].iter())
-            {
-                *lhs -= *rhs;
-            }
-        });
-        p_x
+    /// `acc += scale * (P(X) - R(X))`
+    fn add_quotient_contribution(&self, acc: &mut [C::Scalar], scale: C::Scalar) -> io::Result<()> {
+        self.commitment.get().poly.add_scaled_to(acc, scale)?;
+        for (acc, r) in acc.iter_mut().zip(self.low_degree_equivalent.iter()) {
+            *acc -= scale * r;
+        }
+        Ok(())
     }
 }
 
@@ -137,42 +138,6 @@ where
         // for different sets that are already combined with another challenge
         let y: ChallengeY<_> = transcript.squeeze_challenge_scalar();
 
-        let quotient_contribution = |rotation_set: &RotationSetExtension<E::G1Affine>| {
-            // [P_i_0(X) - R_i_0(X), P_i_1(X) - R_i_1(X), ... ]
-            #[allow(clippy::needless_collect)]
-            let numerators = rotation_set
-                .commitments
-                .as_slice()
-                .into_par_iter()
-                .map(|commitment| commitment.quotient_contribution())
-                .collect::<Vec<_>>();
-
-            // define numerator polynomial as
-            // N_i_j(X) = (P_i_j(X) - R_i_j(X))
-            // and combine polynomials with same evaluation point set
-            // N_i(X) = linear_combination(y, N_i_j(X))
-            // where y is random scalar to combine numerator polynomials
-            let n_x = numerators
-                .into_iter()
-                .zip(powers(*y))
-                .map(|(numerator, power_of_y)| numerator * power_of_y)
-                .reduce(|acc, numerator| acc + &numerator)
-                .unwrap();
-
-            let points = &rotation_set.points[..];
-
-            // quotient contribution of this evaluation set is
-            // Q_i(X) = N_i(X) / Z_i(X) where
-            // Z_i(X) = (x - r_i_0) * (x - r_i_1) * ...
-            let mut poly = div_by_vanishing(n_x, points);
-            poly.resize(self.params.n as usize, E::Fr::ZERO);
-
-            Polynomial {
-                values: poly,
-                _marker: PhantomData,
-            }
-        };
-
         let intermediate_sets = construct_intermediate_sets(queries).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -199,19 +164,32 @@ where
 
         let v: ChallengeV<_> = transcript.squeeze_challenge_scalar();
 
-        #[allow(clippy::needless_collect)]
-        let quotient_polynomials = rotation_sets
-            .as_slice()
-            .into_par_iter()
-            .map(quotient_contribution)
-            .collect::<Vec<_>>();
+        // Every combination below is accumulated in place, one committed polynomial at a
+        // time, so the opening holds a handful of polynomials however many are opened
+        // (and those on disk are never read in whole).
+        let n = self.params.n as usize;
+        let mut h_x = vec![E::Fr::ZERO; n];
+        for (rotation_set, power_of_v) in rotation_sets.iter().zip(powers(*v)) {
+            // define numerator polynomial as
+            // N_i_j(X) = (P_i_j(X) - R_i_j(X))
+            // and combine polynomials with same evaluation point set
+            // N_i(X) = linear_combination(y, N_i_j(X))
+            // where y is random scalar to combine numerator polynomials
+            let mut n_x = vec![E::Fr::ZERO; n];
+            for (commitment, power_of_y) in rotation_set.commitments.iter().zip(powers(*y)) {
+                commitment.add_quotient_contribution(&mut n_x, power_of_y)?;
+            }
 
-        let h_x: Polynomial<E::Fr, Coeff> = quotient_polynomials
-            .into_iter()
-            .zip(powers(*v))
-            .map(|(poly, power_of_v)| poly * power_of_v)
-            .reduce(|acc, poly| acc + &poly)
-            .unwrap();
+            // quotient contribution of this evaluation set is
+            // Q_i(X) = N_i(X) / Z_i(X) where
+            // Z_i(X) = (x - r_i_0) * (x - r_i_1) * ...
+            let q_x = div_by_vanishing(n_x, &rotation_set.points);
+            add_scaled(&mut h_x, &q_x, power_of_v);
+        }
+        let h_x = Polynomial::<_, Coeff> {
+            values: h_x,
+            _marker: PhantomData,
+        };
 
         let h = self
             .params
@@ -220,7 +198,9 @@ where
         transcript.write_point(h)?;
         let u: ChallengeU<_> = transcript.squeeze_challenge_scalar();
 
-        let linearisation_contribution = |rotation_set: RotationSetExtension<E::G1Affine>| {
+        let mut l_x = vec![E::Fr::ZERO; n];
+        let mut z_0_diff = None;
+        for (rotation_set, power_of_v) in rotation_sets.iter().zip(powers(*v)) {
             let mut diffs = super_point_set.clone();
             for point in rotation_set.points.iter() {
                 diffs.remove(point);
@@ -229,66 +209,38 @@ where
 
             // calculate difference vanishing polynomial evaluation
             let z_i = evaluate_vanishing_polynomial(&diffs[..], *u);
-
-            // inner linearisation contributions are
-            // [P_i_0(X) - r_i_0, P_i_1(X) - r_i_1, ... ] where
-            // r_i_j = R_i_j(u) is the evaluation of low degree equivalent polynomial
-            // where u is random evaluation point
-            #[allow(clippy::needless_collect)]
-            let inner_contributions = rotation_set
-                .commitments
-                .as_slice()
-                .into_par_iter()
-                .map(|commitment| commitment.linearisation_contribution(*u))
-                .collect::<Vec<_>>();
+            z_0_diff.get_or_insert(z_i);
 
             // define inner contributor polynomial as
-            // L_i_j(X) = (P_i_j(X) - r_i_j)
+            // L_i_j(X) = (P_i_j(X) - r_i_j) where
+            // r_i_j = R_i_j(u) is the evaluation of low degree equivalent polynomial
+            // where u is random evaluation point
             // and combine polynomials with same evaluation point set
             // L_i(X) = linear_combination(y, L_i_j(X))
-            // where y is random scalar to combine inner contributors
-            let l_x: Polynomial<E::Fr, Coeff> = inner_contributions
-                .into_iter()
-                .zip(powers(*y))
-                .map(|(poly, power_of_y)| poly * power_of_y)
-                .reduce(|acc, poly| acc + &poly)
-                .unwrap();
-
-            // finally scale l_x by difference vanishing polynomial evaluation z_i
-            (l_x * z_i, z_i)
-        };
-
-        #[allow(clippy::type_complexity)]
-        let (linearisation_contributions, z_diffs): (
-            Vec<Polynomial<E::Fr, Coeff>>,
-            Vec<E::Fr>,
-        ) = rotation_sets
-            .into_par_iter()
-            .map(linearisation_contribution)
-            .unzip();
-
-        let l_x: Polynomial<E::Fr, Coeff> = linearisation_contributions
-            .into_iter()
-            .zip(powers(*v))
-            .map(|(poly, power_of_v)| poly * power_of_v)
-            .reduce(|acc, poly| acc + &poly)
-            .unwrap();
+            // where y is random scalar to combine inner contributors,
+            // scaled by difference vanishing polynomial evaluation z_i
+            for (commitment, power_of_y) in rotation_set.commitments.iter().zip(powers(*y)) {
+                let scale = power_of_v * z_i * power_of_y;
+                commitment.add_linearisation_contribution(&mut l_x, scale, *u)?;
+            }
+        }
 
         let super_point_set = super_point_set.into_iter().collect::<Vec<_>>();
         let zt_eval = evaluate_vanishing_polynomial(&super_point_set[..], *u);
-        let l_x = l_x - &(h_x * zt_eval);
+        add_scaled(&mut l_x, &h_x, -zt_eval);
+        drop(h_x);
 
         // sanity check
         #[cfg(debug_assertions)]
         {
-            let must_be_zero = eval_polynomial(&l_x.values[..], *u);
+            let must_be_zero = eval_polynomial(&l_x, *u);
             assert_eq!(must_be_zero, E::Fr::ZERO);
         }
 
         let mut h_x = div_by_vanishing(l_x, &[*u]);
 
         // normalize coefficients by the coefficient of the first polynomial
-        let z_0_diff_inv = z_diffs[0].invert().unwrap();
+        let z_0_diff_inv = z_0_diff.unwrap().invert().unwrap();
         for h_i in h_x.iter_mut() {
             h_i.mul_assign(z_0_diff_inv)
         }

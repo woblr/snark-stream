@@ -4,7 +4,7 @@ use crate::helpers::{SerdeCurveAffine, SerdeFormat, SerdePrimeField};
 use crate::{
     arithmetic::CurveAffine,
     helpers::{
-        for_each_polynomial, polynomial_slice_byte_length, read_polynomial_vec,
+        polynomial_slice_byte_length, read_polynomial_vec,
         write_polynomial_slice,
     },
     poly::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial},
@@ -64,8 +64,8 @@ impl<C: CurveAffine> VerifyingKey<C> {
 /// The proving key for a single permutation argument.
 #[derive(Clone, Debug)]
 pub(crate) struct ProvingKey<C: CurveAffine> {
-    permutations: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-    polys: Vec<Polynomial<C::Scalar, Coeff>>,
+    pub(super) permutations: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
+    pub(super) polys: Vec<Polynomial<C::Scalar, Coeff>>,
     pub(super) cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
 }
 
@@ -85,22 +85,6 @@ where
         })
     }
 
-    /// [`Self::read`], but handing each coset to `spill` instead of keeping it.
-    pub(super) fn read_spilled<R: io::Read>(
-        reader: &mut R,
-        format: SerdeFormat,
-        spill: impl FnMut(Polynomial<C::Scalar, ExtendedLagrangeCoeff>) -> io::Result<()>,
-    ) -> io::Result<Self> {
-        let permutations = read_polynomial_vec(reader, format)?;
-        let polys = read_polynomial_vec(reader, format)?;
-        for_each_polynomial(reader, format, spill)?;
-        Ok(ProvingKey {
-            permutations,
-            polys,
-            cosets: vec![],
-        })
-    }
-
     /// Writes proving key for a single permutation argument to buffer using `Polynomial::write`.  
     pub(super) fn write<W: io::Write>(
         &self,
@@ -115,6 +99,15 @@ where
 }
 
 impl<C: CurveAffine> ProvingKey<C> {
+    /// What is left of the key once its polynomials are on disk.
+    pub(super) fn empty() -> Self {
+        ProvingKey {
+            permutations: vec![],
+            polys: vec![],
+            cosets: vec![],
+        }
+    }
+
     /// Gets the total number of bytes in the serialization of `self`
     pub(super) fn bytes_length(&self) -> usize {
         polynomial_slice_byte_length(&self.permutations)

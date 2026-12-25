@@ -118,12 +118,18 @@ impl<C: CurveAffine> Committed<C> {
         // it always lies on a power-of-two boundary.
         h_poly.truncate(((1u64 << domain.k()) as usize) * domain.get_quotient_poly_degree());
 
-        // Split h(X) up into pieces
-        let h_pieces = h_poly
-            .chunks_exact(params.n() as usize)
-            .map(|v| domain.coeff_from_vec(v.to_vec()))
-            .collect::<Vec<_>>();
-        drop(h_poly);
+        // Split h(X) up into pieces, from the end so that each can be released as it
+        // is copied: only one piece is ever held twice.
+        let n = params.n() as usize;
+        let mut h_pieces: Vec<_> = (0..h_poly.len() / n)
+            .rev()
+            .map(|i| {
+                let piece = h_poly.split_off(i * n);
+                h_poly.shrink_to_fit();
+                domain.coeff_from_vec(piece)
+            })
+            .collect();
+        h_pieces.reverse();
         let h_blinds: Vec<_> = h_pieces
             .iter()
             .map(|_| Blind(C::Scalar::random(&mut rng)))
@@ -185,11 +191,11 @@ impl<C: CurveAffine> Evaluated<C> {
         iter::empty()
             .chain(Some(ProverQuery {
                 point: *x,
-                poly: &self.h_poly,
+                poly: (&self.h_poly).into(),
             }))
             .chain(Some(ProverQuery {
                 point: *x,
-                poly: &self.committed.random_poly,
+                poly: (&self.committed.random_poly).into(),
             }))
     }
 }

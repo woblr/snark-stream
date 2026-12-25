@@ -1,10 +1,7 @@
 use std::fmt::Debug;
 
 use super::commitment::{Blind, MSM};
-use crate::{
-    arithmetic::eval_polynomial,
-    poly::{Coeff, Polynomial},
-};
+use crate::poly::{spilled::Column, Coeff, Polynomial};
 use halo2curves::CurveAffine;
 
 pub trait Query<F>: Sized + Clone + Send + Sync {
@@ -22,7 +19,7 @@ pub struct ProverQuery<'com, C: CurveAffine> {
     /// Point at which polynomial is queried
     pub(crate) point: C::Scalar,
     /// Coefficients of polynomial
-    pub(crate) poly: &'com Polynomial<C::Scalar, Coeff>,
+    pub(crate) poly: Column<'com, C::Scalar, Coeff>,
 }
 
 impl<'com, C> ProverQuery<'com, C>
@@ -35,19 +32,22 @@ where
         poly: &'com Polynomial<C::Scalar, Coeff>,
         _blind: Blind<C::Scalar>,
     ) -> Self {
-        ProverQuery { point, poly }
+        ProverQuery {
+            point,
+            poly: poly.into(),
+        }
     }
 }
 
 #[doc(hidden)]
 #[derive(Copy, Clone)]
 pub struct PolynomialPointer<'com, C: CurveAffine> {
-    pub(crate) poly: &'com Polynomial<C::Scalar, Coeff>,
+    pub(crate) poly: Column<'com, C::Scalar, Coeff>,
 }
 
 impl<'com, C: CurveAffine> PartialEq for PolynomialPointer<'com, C> {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.poly, other.poly)
+        self.poly == other.poly
     }
 }
 
@@ -59,7 +59,9 @@ impl<'com, C: CurveAffine> Query<C::Scalar> for ProverQuery<'com, C> {
         self.point
     }
     fn get_eval(&self) -> Self::Eval {
-        eval_polynomial(&self.poly[..], self.get_point())
+        self.poly
+            .eval(self.get_point())
+            .expect("cannot read a spilled polynomial")
     }
     fn get_commitment(&self) -> Self::Commitment {
         PolynomialPointer { poly: self.poly }
