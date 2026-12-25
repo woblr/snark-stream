@@ -261,15 +261,15 @@ mod test {
         let queries = [
             ProverQuery {
                 point: x.get_scalar(),
-                poly: &ax,
+                poly: (&ax).into(),
             },
             ProverQuery {
                 point: x.get_scalar(),
-                poly: &bx,
+                poly: (&bx).into(),
             },
             ProverQuery {
                 point: y.get_scalar(),
-                poly: &cx,
+                poly: (&cx).into(),
             },
         ]
         .to_vec();

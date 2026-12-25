@@ -76,6 +76,15 @@ jobs:
           done
           target/release/ooc-demo fftcheck 12 "$SS_OOC_DIR" | tee out.txt
           grep -q 'match=OK' out.txt
+      - name: A proving key on disk gives the same proof for every kind of circuit
+        run: |
+          set -euo pipefail
+          export SS_OOC_DIR=$(mktemp -d)
+          for circuit in perm mul lookup shuffle multi; do
+            target/release/ooc-demo provespill 10 $circuit | tee out.txt
+            grep -q 'match=OK' out.txt
+          done
+      - run: cargo test --release --locked -p halo2_backend --lib
       - name: Provers can share a scratch directory
         run: |
           set -euo pipefail

@@ -540,7 +540,7 @@ impl<
             .iter()
             .map(|i| i.instance_polys.as_slice())
             .collect::<Vec<_>>();
-        // snark-stream: with the proving key's cosets on disk, or SS_OOC_REPLACE set, compute
+        // snark-stream: with the proving key on disk, or SS_OOC_REPLACE set, compute
         // h *only* via the disk-backed path (the in-core evaluate_h is skipped
         // entirely, so the prover's peak RSS reflects the out-of-core quotient). The
         // result is byte-identical, so the proof still verifies.
@@ -687,9 +687,14 @@ impl<
 
         // 12. Evaluate permutation, lookups and shuffles at x -----------------------------------
 
+        let fixed_polys = self.pk.fixed_polys();
+        let permutation_polys = self.pk.permutation_polys();
+
         // Evaluate common permutation data
         // [TRANSCRIPT-20]
-        self.pk.permutation.evaluate(x, self.transcript)?;
+        for poly in &permutation_polys {
+            self.transcript.write_scalar(poly.eval(*x)?)?;
+        }
 
         // Evaluate the permutations, if any, at omega^i x.
         // [TRANSCRIPT-21]
@@ -722,7 +727,7 @@ impl<
                             .iter()
                             .map(move |&(column, at)| ProverQuery {
                                 point: self.pk.vk.domain.rotate_omega(*x, at),
-                                poly: &advice.advice_polys[column.index],
+                                poly: (&advice.advice_polys[column.index]).into(),
                             }),
                     )
                     // Permutations
@@ -741,12 +746,16 @@ impl<
                     .iter()
                     .map(|&(column, at)| ProverQuery {
                         point: self.pk.vk.domain.rotate_omega(*x, at),
-                        poly: &self.pk.fixed_polys[column.index],
+                        poly: fixed_polys[column.index],
                         // blind: Blind::default(),
                     }),
             )
             // Copy constraints
-            .chain(self.pk.permutation.open(x))
+            .chain(
+                permutation_polys
+                    .iter()
+                    .map(|&poly| ProverQuery { point: *x, poly }),
+            )
             // We query the h(X) polynomial at x
             .chain(vanishing.open(x));
 
@@ -786,7 +795,6 @@ impl<
                             &self.pk.vk.domain,
                             theta,
                             &advice.advice_polys,
-                            &self.pk.fixed_values,
                             &instance.instance_values,
                             challenges,
                             &mut self.rng,
@@ -826,9 +834,7 @@ impl<
                     &self.pk.vk.cs.permutation,
                     self.params,
                     self.pk,
-                    &self.pk.permutation,
                     &advice.advice_polys,
-                    &self.pk.fixed_values,
                     &instance.instance_values,
                     beta,
                     gamma,
@@ -903,7 +909,6 @@ impl<
                             theta,
                             gamma,
                             &advice.advice_polys,
-                            &self.pk.fixed_values,
                             &instance.instance_values,
                             challenges,
                             &mut self.rng,
@@ -1011,19 +1016,17 @@ impl<
     where
         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
     {
-        let fixed_evals: Vec<_> = self
+        let fixed_polys = self.pk.fixed_polys();
+        let fixed_evals = self
             .pk
             .vk
             .cs
             .fixed_queries
             .iter()
             .map(|&(column, at)| {
-                eval_polynomial(
-                    &self.pk.fixed_polys[column.index],
-                    self.pk.vk.domain.rotate_omega(*x, at),
-                )
+                fixed_polys[column.index].eval(self.pk.vk.domain.rotate_omega(*x, at))
             })
-            .collect();
+            .collect::<std::io::Result<Vec<_>>>()?;
 
         // Hash each fixed column evaluation
         // [TRANSCRIPT-18]

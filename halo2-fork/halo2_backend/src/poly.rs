@@ -16,6 +16,7 @@ use std::ops::{Add, Deref, DerefMut, Index, IndexMut, Mul, RangeFrom, RangeFull,
 pub mod commitment;
 mod domain;
 mod query;
+pub(crate) mod spilled;
 mod strategy;
 
 /// KZG commitment scheme

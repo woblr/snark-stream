@@ -47,16 +47,16 @@ fn shuffle_compress<'a, 'params: 'a, F: WithSmallOrderMulGroup<3>, C, P: Params<
     domain: &EvaluationDomain<C::Scalar>,
     theta: ChallengeTheta<C>,
     advice_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
-    fixed_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     instance_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     challenges: &'a [C::Scalar],
-) -> Compressed<C>
+) -> Result<Compressed<C>, Error>
 where
     C: CurveAffine<ScalarExt = F>,
     C::Curve: Mul<F, Output = C::Curve> + MulAssign<F>,
 {
     // Closure to get values of expressions and compress them
     let compress_expressions = |expressions: &[ExpressionBack<C::Scalar>]| {
+        let fixed_values = pk.fixed_values_for(expressions)?;
         let compressed_expression = expressions
             .iter()
             .map(|expression| {
@@ -64,7 +64,7 @@ where
                     expression,
                     params.n() as usize,
                     1,
-                    fixed_values,
+                    &fixed_values,
                     advice_values,
                     instance_values,
                     challenges,
@@ -73,19 +73,19 @@ where
             .fold(domain.empty_lagrange(), |acc, expression| {
                 acc * *theta + &expression
             });
-        compressed_expression
+        Ok::<_, Error>(compressed_expression)
     };
 
     // Get values of input expressions involved in the shuffle and compress them
-    let input_expression = compress_expressions(&arg.input_expressions);
+    let input_expression = compress_expressions(&arg.input_expressions)?;
 
     // Get values of table expressions involved in the shuffle and compress them
-    let shuffle_expression = compress_expressions(&arg.shuffle_expressions);
+    let shuffle_expression = compress_expressions(&arg.shuffle_expressions)?;
 
-    Compressed {
+    Ok(Compressed {
         input_expression,
         shuffle_expression,
-    }
+    })
 }
 
 /// Given a Shuffle with input expressions and table expressions this method
@@ -111,7 +111,6 @@ pub(in crate::plonk) fn shuffle_commit_product<
     theta: ChallengeTheta<C>,
     gamma: ChallengeGamma<C>,
     advice_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
-    fixed_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     instance_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     challenges: &'a [C::Scalar],
     mut rng: R,
@@ -128,10 +127,9 @@ where
         domain,
         theta,
         advice_values,
-        fixed_values,
         instance_values,
         challenges,
-    );
+    )?;
 
     let blinding_factors = pk.vk.cs.blinding_factors();
 
@@ -237,12 +235,12 @@ impl<C: CurveAffine> Evaluated<C> {
             // Open shuffle product commitments at x
             .chain(Some(ProverQuery {
                 point: *x,
-                poly: &self.constructed.product_poly,
+                poly: (&self.constructed.product_poly).into(),
             }))
             // Open shuffle product commitments at x_next
             .chain(Some(ProverQuery {
                 point: x_next,
-                poly: &self.constructed.product_poly,
+                poly: (&self.constructed.product_poly).into(),
             }))
     }
 }

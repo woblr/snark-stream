@@ -683,10 +683,7 @@ fn prove(mode: &str, dir: &str) {
         SingleStrategy<_>,
     >(&verifier_params, pk.get_vk(), &[vec![]], &mut vr);
 
-    // Both ends: the first commitment, and the final opening, which depends on
-    // everything before it through the transcript.
-    let hex = |b: &[u8]| -> String { b.iter().map(|b| format!("{b:02x}")).collect() };
-    let fp = format!("{}..{}", hex(&proof[..8]), hex(&proof[proof.len() - 8..]));
+    let fp = fingerprint(&proof);
     println!(
         "{mode:<6} k=2^{k}  time={elapsed:.2}s  peakRSS={} MB  verify={}  proofLen={}  proof={fp}",
         rss_mb(),
@@ -702,7 +699,23 @@ fn prove_circuit_check(k: u32, kind: &str) -> bool {
     prove_circuit(k, kind).0
 }
 
-// Returns (verify_ok, first-8-bytes proof fingerprint).
+// Both ends of a proof: the first commitment, and the final opening, which depends on
+// everything before it through the transcript.
+fn fingerprint(proof: &[u8]) -> String {
+    let hex = |b: &[u8]| -> String { b.iter().map(|b| format!("{b:02x}")).collect() };
+    format!("{}..{}", hex(&proof[..8]), hex(&proof[proof.len() - 8..]))
+}
+
+// With SS_SPILL_KEY set, move a freshly generated key to disk before proving with it.
+fn spill_if_asked(mut pk: ProvingKey<G1Affine>) -> ProvingKey<G1Affine> {
+    if std::env::var("SS_SPILL_KEY").is_ok() {
+        let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
+        pk.spill(Path::new(&dir)).expect("spill the proving key");
+    }
+    pk
+}
+
+// Returns (verify_ok, proof fingerprint).
 fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
     let mut rng = test_rng();
     let params = ParamsKZG::<Bn256>::setup(k, &mut rng);
@@ -716,7 +729,7 @@ fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
             k,
         };
         let vk = keygen_vk(&params, &circ).expect("keygen_vk");
-        pk = keygen_pk(&params, vk, &circ).expect("keygen_pk");
+        pk = spill_if_asked(keygen_pk(&params, vk, &circ).expect("keygen_pk"));
         instances.push(vec![]);
         create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
             &params, &pk, &[circ.clone(), circ], &instances, test_rng(), &mut transcript,
@@ -725,7 +738,7 @@ fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
     } else if kind == "mul" {
         let circ = MulGate { k };
         let vk = keygen_vk(&params, &circ).expect("keygen_vk");
-        pk = keygen_pk(&params, vk, &circ).expect("keygen_pk");
+        pk = spill_if_asked(keygen_pk(&params, vk, &circ).expect("keygen_pk"));
         create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
             &params, &pk, &[circ], &[vec![]], test_rng(), &mut transcript,
         )
@@ -733,7 +746,7 @@ fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
     } else if kind == "shuffle" {
         let circ = ShuffleCircuit;
         let vk = keygen_vk(&params, &circ).expect("keygen_vk");
-        pk = keygen_pk(&params, vk, &circ).expect("keygen_pk");
+        pk = spill_if_asked(keygen_pk(&params, vk, &circ).expect("keygen_pk"));
         create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
             &params, &pk, &[circ], &[vec![]], test_rng(), &mut transcript,
         )
@@ -741,7 +754,7 @@ fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
     } else if kind == "lookup" {
         let circ = LookupCircuit { k };
         let vk = keygen_vk(&params, &circ).expect("keygen_vk");
-        pk = keygen_pk(&params, vk, &circ).expect("keygen_pk");
+        pk = spill_if_asked(keygen_pk(&params, vk, &circ).expect("keygen_pk"));
         create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
             &params, &pk, &[circ], &[vec![]], test_rng(), &mut transcript,
         )
@@ -752,7 +765,7 @@ fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
             cols: meta_cols(),
         };
         let vk = keygen_vk(&params, &circ).expect("keygen_vk");
-        pk = keygen_pk(&params, vk, &circ).expect("keygen_pk");
+        pk = spill_if_asked(keygen_pk(&params, vk, &circ).expect("keygen_pk"));
         create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
             &params, &pk, &[circ], &[vec![]], test_rng(), &mut transcript,
         )
@@ -763,14 +776,14 @@ fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
             k,
         };
         let vk = keygen_vk(&params, &circ).expect("keygen_vk");
-        pk = keygen_pk(&params, vk, &circ).expect("keygen_pk");
+        pk = spill_if_asked(keygen_pk(&params, vk, &circ).expect("keygen_pk"));
         create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
             &params, &pk, &[circ], &[vec![]], test_rng(), &mut transcript,
         )
         .expect("create_proof");
     }
     let proof = transcript.finalize();
-    let fp: String = proof.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let fp = fingerprint(&proof);
     let verifier_params = params.verifier_params();
     let mut vr = Blake2bRead::<_, G1Affine, Challenge255<_>>::init(&proof[..]);
     let ok = verify_proof_multi::<
@@ -819,6 +832,17 @@ fn main() {
             let kind = args.get(3).map_or("perm", String::as_str);
             let ok = prove_circuit_check(k, kind);
             println!("provedisk k=2^{k}  verify={}", if ok { "OK" } else { "FAIL" });
+        }
+        Some("provespill") => {
+            // Prove the same circuit with the key in RAM and with all of it on disk
+            // (SS_OOC_DIR): both must verify and be the same proof.
+            let k: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let kind = args.get(3).map_or("perm", String::as_str);
+            let resident = prove_circuit(k, kind);
+            std::env::set_var("SS_SPILL_KEY", "1");
+            let spilled = prove_circuit(k, kind);
+            let ok = resident.0 && resident == spilled;
+            println!("provespill k=2^{k} {kind}  match={}", if ok { "OK" } else { "FAIL" });
         }
         Some("qmem") => {
             // Isolated quotient benchmark: keygen a wide custom-gates pk, fill the
@@ -968,6 +992,6 @@ fn main() {
             >(&verifier_params, pk.get_vk(), &[vec![]], &mut vr);
             println!("selftest k=2^{k}  verify={}", if ok { "OK" } else { "FAIL" });
         }
-        _ => eprintln!("usage: gen <k> <dir> | prove <stock|stream|disk> <dir>"),
+        _ => eprintln!("usage: gen <k> <dir> | prove <stock|stream|disk> <dir> | provespill <k> <circuit>"),
     }
 }

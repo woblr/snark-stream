@@ -7,6 +7,7 @@ use crate::plonk::{
     circuit::{ConstraintSystemBack, ExpressionBack, VarBack},
     lookup, permutation, ProvingKey,
 };
+use crate::poly::spilled::{Column, SpilledPoly};
 use crate::poly::{Basis, LagrangeBasis};
 use crate::{
     arithmetic::{parallelize, CurveAffine},
@@ -38,90 +39,27 @@ fn ss_rss_mb() -> u64 {
         .map_or(0, |kb| kb / 1024)
 }
 
-/// A `2^extended_k` extended coset spilled to a scratch file as canonical
-/// `PrimeField::to_repr` records, from which only a tile-sized window is ever read
-/// back (the snark-stream `evaluate_h_ooc_disk` path). Field-generic, so it works
-/// at the generic prover call site without a `SerdeObject` bound; the resident set
-/// is the window, not the domain.
+/// A proving key's columns, on disk instead of in RAM. The extended cosets are its
+/// largest part (each is `2^(extended_k - k)` times a column) and are read a window at
+/// a time by the quotient; the rest are read a column or less at a time.
 #[derive(Debug)]
-struct ReprCoset {
-    f: std::fs::File,
-    size: usize,
-    width: usize,
-}
-
-impl ReprCoset {
-    /// Records converted per read or write, so that moving a coset does not hold a
-    /// second full copy of it as bytes.
-    const CHUNK: usize = 1 << 13;
-
-    /// `size` zeros.
-    fn zeroed<F: PrimeField>(dir: &std::path::Path, size: usize) -> std::io::Result<Self> {
-        let width = F::Repr::default().as_ref().len();
-        let f = halo2_stream::disk::scratch_file(dir)?;
-        f.set_len((size * width) as u64)?;
-        Ok(Self { f, size, width })
-    }
-
-    fn create<F: PrimeField>(dir: &std::path::Path, vals: &[F]) -> std::io::Result<Self> {
-        let coset = Self::zeroed::<F>(dir, vals.len())?;
-        coset.write_at(0, vals)?;
-        Ok(coset)
-    }
-
-    fn write_at<F: PrimeField>(&self, start: usize, vals: &[F]) -> std::io::Result<()> {
-        use std::os::unix::fs::FileExt;
-        let mut buf = vec![0u8; vals.len().min(Self::CHUNK) * self.width];
-        for (n, chunk) in vals.chunks(Self::CHUNK).enumerate() {
-            let bytes = &mut buf[..chunk.len() * self.width];
-            for (v, c) in chunk.iter().zip(bytes.chunks_exact_mut(self.width)) {
-                c.copy_from_slice(v.to_repr().as_ref());
-            }
-            let off = start + n * Self::CHUNK;
-            self.f.write_all_at(bytes, (off * self.width) as u64)?;
-        }
-        Ok(())
-    }
-
-    /// The window `[start - halo, start - halo + wl)` (mod `size`), wrapping at the
-    /// boundary — exactly the range the in-RAM `win` closure builds.
-    fn window<F: PrimeField>(&self, start: usize, halo: usize, wl: usize) -> std::io::Result<Vec<F>> {
-        use std::os::unix::fs::FileExt;
-        let mut out = Vec::with_capacity(wl);
-        let mut cur = (start as i64 - halo as i64).rem_euclid(self.size as i64) as usize;
-        let mut buf = vec![0u8; wl.min(Self::CHUNK) * self.width];
-        while out.len() < wl {
-            let run = (wl - out.len()).min(self.size - cur).min(Self::CHUNK);
-            let bytes = &mut buf[..run * self.width];
-            self.f.read_exact_at(bytes, (cur * self.width) as u64)?;
-            for c in bytes.chunks_exact(self.width) {
-                let mut repr = F::Repr::default();
-                repr.as_mut().copy_from_slice(c);
-                out.push(Option::<F>::from(F::from_repr(repr)).expect("canonical repr"));
-            }
-            cur = (cur + run) % self.size;
-        }
-        Ok(out)
-    }
-}
-
-/// A proving key's extended cosets, on disk instead of in RAM. They are its largest
-/// part (each is `2^(extended_k - k)` times a column) and only the quotient reads
-/// them, which it can do a window at a time.
-#[derive(Debug)]
-pub(in crate::plonk) struct SpilledCosets {
+pub(in crate::plonk) struct SpilledKey {
     /// Where these, and the quotient's own scratch files, live.
     pub(in crate::plonk) dir: std::path::PathBuf,
-    l0: ReprCoset,
-    l_last: ReprCoset,
-    l_active_row: ReprCoset,
-    fixed: Vec<ReprCoset>,
-    permutation: Vec<ReprCoset>,
+    l0: SpilledPoly,
+    l_last: SpilledPoly,
+    l_active_row: SpilledPoly,
+    pub(in crate::plonk) fixed_values: Vec<SpilledPoly>,
+    pub(in crate::plonk) fixed_polys: Vec<SpilledPoly>,
+    pub(in crate::plonk) fixed_cosets: Vec<SpilledPoly>,
+    pub(in crate::plonk) permutations: Vec<SpilledPoly>,
+    pub(in crate::plonk) permutation_polys: Vec<SpilledPoly>,
+    pub(in crate::plonk) permutation_cosets: Vec<SpilledPoly>,
 }
 
-impl SpilledCosets {
-    /// Start with the three Lagrange selectors; the columns follow one at a time, so
-    /// a key can be read from a file without ever being resident.
+impl SpilledKey {
+    /// Start with the three Lagrange selectors; the columns are pushed one at a time,
+    /// so a key can be read from a file without ever being resident.
     pub(in crate::plonk) fn new<F: PrimeField>(
         dir: &std::path::Path,
         l0: &Polynomial<F, ExtendedLagrangeCoeff>,
@@ -130,47 +68,16 @@ impl SpilledCosets {
     ) -> std::io::Result<Self> {
         Ok(Self {
             dir: dir.to_path_buf(),
-            l0: ReprCoset::create(dir, l0)?,
-            l_last: ReprCoset::create(dir, l_last)?,
-            l_active_row: ReprCoset::create(dir, l_active_row)?,
-            fixed: vec![],
-            permutation: vec![],
+            l0: SpilledPoly::create(dir, l0)?,
+            l_last: SpilledPoly::create(dir, l_last)?,
+            l_active_row: SpilledPoly::create(dir, l_active_row)?,
+            fixed_values: vec![],
+            fixed_polys: vec![],
+            fixed_cosets: vec![],
+            permutations: vec![],
+            permutation_polys: vec![],
+            permutation_cosets: vec![],
         })
-    }
-
-    pub(in crate::plonk) fn push_fixed<F: PrimeField>(
-        &mut self,
-        coset: &Polynomial<F, ExtendedLagrangeCoeff>,
-    ) -> std::io::Result<()> {
-        self.fixed.push(ReprCoset::create(&self.dir, coset)?);
-        Ok(())
-    }
-
-    pub(in crate::plonk) fn push_permutation<F: PrimeField>(
-        &mut self,
-        coset: &Polynomial<F, ExtendedLagrangeCoeff>,
-    ) -> std::io::Result<()> {
-        self.permutation.push(ReprCoset::create(&self.dir, coset)?);
-        Ok(())
-    }
-}
-
-/// A proving-key coset, wherever it lives.
-#[derive(Clone, Copy)]
-enum KeyCoset<'a, F> {
-    Resident(&'a Polynomial<F, ExtendedLagrangeCoeff>),
-    Spilled(&'a ReprCoset),
-}
-
-impl<'a, F: PrimeField> KeyCoset<'a, F> {
-    fn all(
-        resident: &'a [Polynomial<F, ExtendedLagrangeCoeff>],
-        spilled: Option<&'a Vec<ReprCoset>>,
-    ) -> Vec<Self> {
-        match spilled {
-            Some(cosets) => cosets.iter().map(Self::Spilled).collect(),
-            None => resident.iter().map(Self::Resident).collect(),
-        }
     }
 }
 
@@ -487,7 +394,7 @@ impl<C: CurveAffine> Evaluator<C> {
         permutations: &[permutation::prover::Committed<C>],
         tile: usize,
     ) -> Polynomial<C::ScalarExt, ExtendedLagrangeCoeff> {
-        assert!(pk.spilled.is_none(), "the proving key's cosets are on disk");
+        assert!(pk.spilled.is_none(), "the proving key is on disk");
         let domain = &pk.vk.domain;
         let size = domain.extended_len();
         let rot_scale = 1i32 << (domain.extended_k() - domain.k());
@@ -819,7 +726,7 @@ impl<C: CurveAffine> Evaluator<C> {
     /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one coset during
     /// the spill phase and `O(tile)` per thread during the evaluation. The proving-key
     /// cosets (`fixed_cosets`, `l0/l_last/l_active`, `permutation.cosets`) are read a
-    /// window at a time too, from RAM or from disk ([`ProvingKey::spill_cosets`]).
+    /// window at a time too, from RAM or from disk ([`ProvingKey::spill`]).
     /// Byte-for-byte identical to `evaluate_h`; scratch lives under `dir`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::plonk) fn evaluate_h_ooc_disk(
@@ -844,19 +751,19 @@ impl<C: CurveAffine> Evaluator<C> {
         let extended_omega = domain.get_extended_omega();
         let one = C::ScalarExt::ONE;
         let spilled = pk.spilled.as_deref();
-        let fixed = KeyCoset::all(&pk.fixed_cosets, spilled.map(|s| &s.fixed));
+        let fixed = Column::all(&pk.fixed_cosets, spilled.map(|s| &s.fixed_cosets));
         let perm_cosets =
-            KeyCoset::all(&pk.permutation.cosets, spilled.map(|s| &s.permutation));
+            Column::all(&pk.permutation.cosets, spilled.map(|s| &s.permutation_cosets));
         let (l0, l_last, l_active_row) = match spilled {
             Some(s) => (
-                KeyCoset::Spilled(&s.l0),
-                KeyCoset::Spilled(&s.l_last),
-                KeyCoset::Spilled(&s.l_active_row),
+                Column::Spilled(&s.l0),
+                Column::Spilled(&s.l_last),
+                Column::Spilled(&s.l_active_row),
             ),
             None => (
-                KeyCoset::Resident(&pk.l0),
-                KeyCoset::Resident(&pk.l_last),
-                KeyCoset::Resident(&pk.l_active_row),
+                Column::Resident(&pk.l0),
+                Column::Resident(&pk.l_last),
+                Column::Resident(&pk.l_active_row),
             ),
         };
         let p = &pk.vk.cs.permutation;
@@ -904,13 +811,13 @@ impl<C: CurveAffine> Evaluator<C> {
         // coset), instead of materialising them all in RAM.
         let spill = |poly: &Polynomial<C::ScalarExt, Coeff>| {
             let ext = domain.coeff_to_extended(poly.clone());
-            ReprCoset::create(dir, &ext.values)
+            SpilledPoly::create(dir, &ext.values)
         };
-        let advice_d: Vec<Vec<ReprCoset>> = advice_polys
+        let advice_d: Vec<Vec<SpilledPoly>> = advice_polys
             .iter()
             .map(|aps| aps.iter().map(spill).collect::<std::io::Result<_>>())
             .collect::<std::io::Result<_>>()?;
-        let instance_d: Vec<Vec<ReprCoset>> = instance_polys
+        let instance_d: Vec<Vec<SpilledPoly>> = instance_polys
             .iter()
             .map(|ips| ips.iter().map(spill).collect::<std::io::Result<_>>())
             .collect::<std::io::Result<_>>()?;
@@ -920,14 +827,14 @@ impl<C: CurveAffine> Evaluator<C> {
             _marker: std::marker::PhantomData,
         };
         // Window of a coset spilled above.
-        let dwin = |rc: &ReprCoset, s: usize, wl: usize| -> std::io::Result<_> {
+        let dwin = |rc: &SpilledPoly, s: usize, wl: usize| -> std::io::Result<_> {
             Ok(poly(rc.window(s, halo, wl)?))
         };
         // Window of a proving-key coset.
-        let win = |coset: KeyCoset<C::ScalarExt>, s: usize, wl: usize| -> std::io::Result<_> {
+        let win = |coset: Column<C::ScalarExt, ExtendedLagrangeCoeff>, s: usize, wl: usize| -> std::io::Result<_> {
             match coset {
-                KeyCoset::Spilled(rc) => dwin(rc, s, wl),
-                KeyCoset::Resident(coset) => {
+                Column::Spilled(rc) => dwin(rc, s, wl),
+                Column::Resident(coset) => {
                     let lo = s as i64 - halo as i64;
                     let at = |j| coset[(lo + j as i64).rem_euclid(size as i64) as usize];
                     Ok(poly((0..wl).map(at).collect()))
@@ -936,7 +843,7 @@ impl<C: CurveAffine> Evaluator<C> {
         };
 
         // The output accumulator, streamed to disk a tile at a time.
-        let acc = ReprCoset::zeroed::<C::ScalarExt>(dir, size)?;
+        let acc = SpilledPoly::zeroed::<C::ScalarExt>(dir, size)?;
 
         let trace = std::env::var("SS_RSS_TRACE").is_ok();
         if trace {
@@ -954,12 +861,12 @@ impl<C: CurveAffine> Evaluator<C> {
             .zip(lookups.iter())
         {
             // Spill the per-instance product / permuted cosets (one at a time).
-            let shuffle_d: Vec<ReprCoset> = shuffles_inst
+            let shuffle_d: Vec<SpilledPoly> = shuffles_inst
                 .iter()
                 .map(|sh| spill(&sh.product_poly))
                 .collect::<std::io::Result<_>>()?;
             #[allow(clippy::type_complexity)]
-            let lookup_d: Vec<(ReprCoset, ReprCoset, ReprCoset)> = lookups_inst
+            let lookup_d: Vec<(SpilledPoly, SpilledPoly, SpilledPoly)> = lookups_inst
                 .iter()
                 .map(|lk| {
                     Ok((
@@ -970,7 +877,7 @@ impl<C: CurveAffine> Evaluator<C> {
                 })
                 .collect::<std::io::Result<_>>()?;
             let sets = &permutation.sets;
-            let ppc_d: Vec<ReprCoset> = sets
+            let ppc_d: Vec<SpilledPoly> = sets
                 .iter()
                 .map(|set| spill(&set.permutation_product_poly))
                 .collect::<std::io::Result<_>>()?;
@@ -1203,7 +1110,7 @@ impl<C: CurveAffine> Evaluator<C> {
         shuffles: &[Vec<shuffle::prover::Committed<C>>],
         permutations: &[permutation::prover::Committed<C>],
     ) -> Polynomial<C::ScalarExt, ExtendedLagrangeCoeff> {
-        assert!(pk.spilled.is_none(), "the proving key's cosets are on disk");
+        assert!(pk.spilled.is_none(), "the proving key is on disk");
         let domain = &pk.vk.domain;
         let size = domain.extended_len();
         let rot_scale = 1 << (domain.extended_k() - domain.k());

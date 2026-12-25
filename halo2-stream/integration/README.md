@@ -61,7 +61,7 @@ BIN=./target/release/ooc-demo
 $BIN gen 20 /var/tmp            # trusted setup + keygen; SRS + pk to disk
 $BIN prove stock  /var/tmp      # prove with the SRS loaded into RAM (stock halo2)
 $BIN prove stream /var/tmp      # prove with the SRS streamed from disk
-$BIN prove disk   /var/tmp      # as stream, with the key's extended cosets on disk too
+$BIN prove disk   /var/tmp      # as stream, with the proving key on disk too
 
 # Quotient: prove a circuit; the prover recomputes the quotient out-of-core
 # (tiled, windowed) and asserts it byte-identical to in-core, then verifies.
@@ -144,20 +144,26 @@ FFT/quotient. The next section takes on the first of those.
 ## The proving key
 
 The key's extended cosets (`l0/l_last/l_active_row`, the fixed columns, the
-permutation columns) are its bulk, and only the quotient reads them.
-`ProvingKey::spill_cosets(dir)` moves them to scratch files;
-`ProvingKey::read_spilled` (`pk_read_spilled` in `halo2_proofs`) loads a key file
-without them ever being resident. The prover then uses `evaluate_h_ooc_disk` on its
-own, with tiles evaluated in parallel. Such a key cannot be serialized, and the
-in-core evaluators refuse it.
+permutation columns) are its bulk, and only the quotient reads them. Its base-domain
+columns are read one at a time: values by the permutation, lookup and shuffle arguments,
+coefficients by the evaluations at `x` and the opening. `ProvingKey::spill(dir)` moves
+all of them to scratch files; `ProvingKey::read_spilled` (`pk_read_spilled` in
+`halo2_proofs`) loads a key file without it ever being resident. The prover then uses
+`evaluate_h_ooc_disk` on its own, with tiles evaluated in parallel. Such a key cannot be
+serialized, and the in-core evaluators refuse it.
+
+Two changes apply to every key. SHPLONK and GWC accumulate each linear combination in
+place rather than cloning all the opened polynomials first, and the quotient is split
+into its pieces without a second full copy. `provespill <k> <circuit>` proves a circuit
+with the key in RAM and on disk and checks that the proofs are the same.
 
 Peak RSS and proving time on GitHub's 4-core runners (*Memory budget* workflow), all
 proofs identical and verified:
 
 | k | stock | stream | disk |
 |---|------:|-------:|-----:|
-| 2^20 | 2747 MB, 26 s | 2643 MB, 36 s | **1141 MB**, 37 s |
-| 2^21 | 5461 MB, 71 s | 5232 MB, 106 s | **2224 MB**, 108 s |
+| 2^20 | 2746 MB, 24 s | 2645 MB, 34 s | **533 MB**, 36 s |
+| 2^21 | 5461 MB, 50 s | 5230 MB, 72 s | **1062 MB**, 76 s |
 
 ## Upstream zcash/halo2 (IPA)
 
