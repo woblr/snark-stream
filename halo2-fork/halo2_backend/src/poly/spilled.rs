@@ -71,7 +71,6 @@ impl SpilledPoly {
     }
 
     pub(crate) fn write_at<F: PrimeField>(&self, start: usize, vals: &[F]) -> std::io::Result<()> {
-        use std::os::unix::fs::FileExt;
         let mut buf = vec![0u8; vals.len().min(Self::CHUNK) * self.width];
         for (n, chunk) in vals.chunks(Self::CHUNK).enumerate() {
             let bytes = &mut buf[..chunk.len() * self.width];
@@ -79,7 +78,7 @@ impl SpilledPoly {
                 c.copy_from_slice(v.to_repr().as_ref());
             }
             let off = start + n * Self::CHUNK;
-            self.f.write_all_at(bytes, (off * self.width) as u64)?;
+            halo2_stream::disk::write_back_at(&self.f, bytes, (off * self.width) as u64)?;
         }
         Ok(())
     }

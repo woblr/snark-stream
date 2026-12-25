@@ -472,6 +472,7 @@ name = "halo2-stream"
 version = "0.1.0"
 dependencies = [
  "halo2curves",
+ "libc",
  "rayon",
 ]
 

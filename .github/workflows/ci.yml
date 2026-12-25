@@ -62,6 +62,18 @@ jobs:
           for mode in stock stream disk; do $bin prove $mode "$dir"; done | tee out.txt
           test "$(grep -c 'verify=OK' out.txt)" -eq 3
           test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
+      - name: Under a memory limit only the prover with everything on disk finishes
+        run: |
+          set -euo pipefail
+          bin=$PWD/target/release/ooc-demo
+          dir=$(mktemp -d -p /var/tmp)
+          capped() { sudo systemd-run --scope -q -p MemoryMax=128M -p MemorySwapMax=0 -- "$@"; }
+          $bin gen 18 "$dir"
+          rc=0; capped "$bin" prove stock "$dir" || rc=$?
+          test "$rc" -eq 137
+          { $bin prove stock "$dir"; capped "$bin" prove disk "$dir"; } | tee out.txt
+          test "$(grep -c 'verify=OK' out.txt)" -eq 2
+          test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
       - name: Out-of-core quotient matches in-core
         run: |
           set -euo pipefail
