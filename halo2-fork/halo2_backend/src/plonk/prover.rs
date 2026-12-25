@@ -6,7 +6,7 @@ use rand_core::RngCore;
 use std::collections::{BTreeSet, HashSet};
 use std::{collections::HashMap, iter};
 
-use crate::arithmetic::{eval_polynomial, CurveAffine};
+use crate::arithmetic::CurveAffine;
 use crate::plonk::{
     lookup, lookup::prover::lookup_commit_permuted, permutation,
     permutation::prover::permutation_commit, shuffle, shuffle::prover::shuffle_commit_product,
@@ -15,6 +15,7 @@ use crate::plonk::{
 };
 use crate::poly::{
     commitment::{self, Blind, CommitmentScheme, Params},
+    spilled::{Column, StoredPoly},
     Basis, Coeff, LagrangeCoeff, Polynomial, ProverQuery,
 };
 use crate::transcript::{EncodedChallenge, TranscriptWrite};
@@ -27,15 +28,19 @@ use halo2_middleware::zal::{
 /// Collection of instance data used during proving for a single circuit proof.
 #[derive(Debug)]
 struct InstanceSingle<C: CurveAffine> {
-    pub instance_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-    pub instance_polys: Vec<Polynomial<C::Scalar, Coeff>>,
+    pub instance_values: Vec<StoredPoly<C::Scalar, LagrangeCoeff>>,
+    pub instance_polys: Vec<StoredPoly<C::Scalar, Coeff>>,
 }
 
 /// Collection of advice data used during proving for a single circuit proof.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct AdviceSingle<C: CurveAffine, B: Basis> {
-    pub advice_polys: Vec<Polynomial<C::Scalar, B>>,
+    pub advice_polys: Vec<StoredPoly<C::Scalar, B>>,
     pub advice_blinds: Vec<Blind<C::Scalar>>,
+}
+
+fn columns<F, B>(polys: &[StoredPoly<F, B>]) -> Vec<Column<'_, F, B>> {
+    polys.iter().map(StoredPoly::column).collect()
 }
 
 /// The prover object used to create proofs interactively by passing the witnesses to commit at
@@ -219,14 +224,14 @@ impl<
 
                 let instance_polys: Vec<_> = instance_values
                     .iter()
-                    .map(|poly| {
-                        let lagrange_vec = domain.lagrange_from_vec(poly.to_vec());
-                        domain.lagrange_to_coeff(lagrange_vec)
-                    })
-                    .collect();
+                    .map(|poly| pk.store(domain.lagrange_to_coeff(poly.clone())))
+                    .collect::<Result<_, _>>()?;
 
                 Ok(InstanceSingle {
-                    instance_values,
+                    instance_values: instance_values
+                        .into_iter()
+                        .map(|poly| pk.store(poly))
+                        .collect::<Result<_, _>>()?,
                     instance_polys,
                 })
             };
@@ -242,17 +247,16 @@ impl<
         // Create an structure to hold the advice polynomials and its blinds, it will be filled later in the
         // [`commit_phase`].
 
-        let advices = vec![
-            AdviceSingle::<Scheme::Curve, LagrangeCoeff> {
+        let advices = circuits_instances
+            .iter()
+            .map(|_| AdviceSingle::<Scheme::Curve, LagrangeCoeff> {
                 // Create vectors with empty polynomials to free space while they are not being used
-                advice_polys: vec![
-                    Polynomial::new_empty(0, Scheme::Scalar::ZERO);
-                    meta.num_advice_columns
-                ],
+                advice_polys: (0..meta.num_advice_columns)
+                    .map(|_| StoredPoly::Resident(Polynomial::new_empty(0, Scheme::Scalar::ZERO)))
+                    .collect(),
                 advice_blinds: vec![Blind::default(); meta.num_advice_columns],
-            };
-            circuits_instances.len()
-        ];
+            })
+            .collect();
 
         // Challenges will be also filled later in the [`commit_phase`].
 
@@ -426,7 +430,7 @@ impl<
             for ((column_index, advice_values), blind) in
                 column_indices.iter().zip(advice_values).zip(blinds)
             {
-                advice.advice_polys[*column_index] = advice_values;
+                advice.advice_polys[*column_index] = self.pk.store(advice_values)?;
                 advice.advice_blinds[*column_index] = blind;
             }
             Ok(())
@@ -523,7 +527,7 @@ impl<
         let vanishing_committed = self.gen_committed_vanishing()?;
 
         // 6. Generate the advice polys ------------------------------------------------------------------
-        let advice = self.gen_advice_polys();
+        let advice = self.gen_advice_polys()?;
 
         // 7. Evaluate the h(X) polynomial -----------------------------------------------------------
 
@@ -533,12 +537,12 @@ impl<
 
         let advice_slices = advice
             .iter()
-            .map(|a| a.advice_polys.as_slice())
+            .map(|a| columns(&a.advice_polys))
             .collect::<Vec<_>>();
         let instance_slices = self
             .instances
             .iter()
-            .map(|i| i.instance_polys.as_slice())
+            .map(|i| columns(&i.instance_polys))
             .collect::<Vec<_>>();
         // snark-stream: with the proving key on disk, or SS_OOC_REPLACE set, compute
         // h *only* via the disk-backed path (the in-core evaluate_h is skipped
@@ -728,7 +732,7 @@ impl<
                             .iter()
                             .map(move |&(column, at)| ProverQuery {
                                 point: self.pk.vk.domain.rotate_omega(*x, at),
-                                poly: (&advice.advice_polys[column.index]).into(),
+                                poly: advice.advice_polys[column.index].column(),
                             }),
                     )
                     // Permutations
@@ -795,8 +799,8 @@ impl<
                             self.params,
                             &self.pk.vk.domain,
                             theta,
-                            &advice.advice_polys,
-                            &instance.instance_values,
+                            &columns(&advice.advice_polys),
+                            &columns(&instance.instance_values),
                             challenges,
                             &mut self.rng,
                             self.transcript,
@@ -835,8 +839,8 @@ impl<
                     &self.pk.vk.cs.permutation,
                     self.params,
                     self.pk,
-                    &advice.advice_polys,
-                    &instance.instance_values,
+                    &columns(&advice.advice_polys),
+                    &columns(&instance.instance_values),
                     beta,
                     gamma,
                     &mut self.rng,
@@ -909,8 +913,8 @@ impl<
                             &self.pk.vk.domain,
                             theta,
                             gamma,
-                            &advice.advice_polys,
-                            &instance.instance_values,
+                            &columns(&advice.advice_polys),
+                            &columns(&instance.instance_values),
                             challenges,
                             &mut self.rng,
                             self.transcript,
@@ -928,14 +932,14 @@ impl<
         let committed_vanishing = vanishing::Argument::commit(
             &self.engine.msm_backend,
             self.params,
-            &self.pk.vk.domain,
+            self.pk,
             &mut self.rng,
             self.transcript,
         )?;
         Ok(committed_vanishing)
     }
 
-    fn gen_advice_polys(&mut self) -> Vec<AdviceSingle<Scheme::Curve, Coeff>>
+    fn gen_advice_polys(&mut self) -> Result<Vec<AdviceSingle<Scheme::Curve, Coeff>>, Error>
     where
         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
     {
@@ -947,13 +951,16 @@ impl<
                      advice_polys,
                      advice_blinds,
                  }| {
-                    AdviceSingle {
+                    Ok(AdviceSingle {
                         advice_polys: advice_polys
                             .into_iter()
-                            .map(|poly| self.pk.vk.domain.lagrange_to_coeff(poly))
-                            .collect::<Vec<_>>(),
+                            .map(|poly| {
+                                let poly = poly.into_poly()?;
+                                self.pk.store(self.pk.vk.domain.lagrange_to_coeff(poly))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
                         advice_blinds,
-                    }
+                    })
                 },
             )
             .collect()
@@ -995,12 +1002,11 @@ impl<
                 .advice_queries
                 .iter()
                 .map(|&(column, at)| {
-                    eval_polynomial(
-                        &advice.advice_polys[column.index],
-                        self.pk.vk.domain.rotate_omega(*x, at),
-                    )
+                    advice.advice_polys[column.index]
+                        .column()
+                        .eval(self.pk.vk.domain.rotate_omega(*x, at))
                 })
-                .collect();
+                .collect::<std::io::Result<_>>()?;
 
             // Hash each advice column evaluation
             for eval in advice_evals.iter() {

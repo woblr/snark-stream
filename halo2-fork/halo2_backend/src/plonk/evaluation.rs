@@ -11,7 +11,7 @@ use crate::poly::spilled::{Column, SpilledCoset, SpilledPoly};
 use crate::poly::{Basis, LagrangeBasis};
 use crate::{
     arithmetic::{parallelize, CurveAffine},
-    poly::{Coeff, ExtendedLagrangeCoeff, Polynomial},
+    poly::{Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial},
 };
 use group::ff::{Field, PrimeField, WithSmallOrderMulGroup};
 use halo2_middleware::circuit::Any;
@@ -19,6 +19,7 @@ use halo2_middleware::multicore::{IntoParallelIterator, ParallelIterator};
 use halo2_middleware::poly::Rotation;
 
 use super::shuffle;
+use std::borrow::Cow;
 
 /// Return the index in the polynomial of size `isize` after rotation `rot`.
 fn get_rotation_idx(idx: usize, rot: i32, rot_scale: i32, isize: i32) -> usize {
@@ -55,6 +56,15 @@ pub(in crate::plonk) struct SpilledKey {
     pub(in crate::plonk) permutations: Vec<SpilledPoly>,
     pub(in crate::plonk) permutation_polys: Vec<SpilledPoly>,
     pub(in crate::plonk) permutation_cosets: Vec<SpilledPoly>,
+}
+
+/// The extended coset of `poly`, in RAM.
+fn extended<F: WithSmallOrderMulGroup<3>>(
+    domain: &EvaluationDomain<F>,
+    poly: Column<F, Coeff>,
+) -> Polynomial<F, ExtendedLagrangeCoeff> {
+    let poly = poly.load().expect("cannot read a spilled polynomial");
+    domain.coeff_to_extended(poly.into_owned())
 }
 
 /// Value used in [`Calculation`]
@@ -358,8 +368,8 @@ impl<C: CurveAffine> Evaluator<C> {
     pub(in crate::plonk) fn evaluate_h_ooc(
         &self,
         pk: &ProvingKey<C>,
-        advice_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
-        instance_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
+        advice_polys: &[Vec<Column<C::ScalarExt, Coeff>>],
+        instance_polys: &[Vec<Column<C::ScalarExt, Coeff>>],
         challenges: &[C::ScalarExt],
         y: C::ScalarExt,
         beta: C::ScalarExt,
@@ -426,11 +436,11 @@ impl<C: CurveAffine> Evaluator<C> {
 
         let advice: Vec<Vec<Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>>> = advice_polys
             .iter()
-            .map(|aps| aps.iter().map(|p| domain.coeff_to_extended(p.clone())).collect())
+            .map(|aps| aps.iter().map(|&p| extended(domain, p)).collect())
             .collect();
         let instance: Vec<Vec<Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>>> = instance_polys
             .iter()
-            .map(|ips| ips.iter().map(|p| domain.coeff_to_extended(p.clone())).collect())
+            .map(|ips| ips.iter().map(|&p| extended(domain, p)).collect())
             .collect();
 
         // Window `[s - halo, s + wl - halo)` (mod size) of one coset.
@@ -456,7 +466,7 @@ impl<C: CurveAffine> Evaluator<C> {
             // Shuffle grand-product cosets for this instance (extended form).
             let shuffle_pc: Vec<Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>> = shuffles_inst
                 .iter()
-                .map(|sh| domain.coeff_to_extended(sh.product_poly.clone()))
+                .map(|sh| extended(domain, sh.product_poly.column()))
                 .collect();
             // Lookup product / permuted-input / permuted-table cosets for this
             // instance (extended form).
@@ -469,9 +479,9 @@ impl<C: CurveAffine> Evaluator<C> {
                 .iter()
                 .map(|lk| {
                     (
-                        domain.coeff_to_extended(lk.product_poly.clone()),
-                        domain.coeff_to_extended(lk.permuted_input_poly.clone()),
-                        domain.coeff_to_extended(lk.permuted_table_poly.clone()),
+                        extended(domain, lk.product_poly.column()),
+                        extended(domain, lk.permuted_input_poly.column()),
+                        extended(domain, lk.permuted_table_poly.column()),
                     )
                 })
                 .collect();
@@ -479,7 +489,7 @@ impl<C: CurveAffine> Evaluator<C> {
             let sets = &permutation.sets;
             let ppc: Vec<Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>> = sets
                 .iter()
-                .map(|set| domain.coeff_to_extended(set.permutation_product_poly.clone()))
+                .map(|set| extended(domain, set.permutation_product_poly.column()))
                 .collect();
             let chunk_len = pk.vk.cs.degree() - 2;
             let last_rotation = Rotation(-((blinding_factors + 1) as i32));
@@ -708,8 +718,8 @@ impl<C: CurveAffine> Evaluator<C> {
     pub(in crate::plonk) fn evaluate_h_ooc_disk(
         &self,
         pk: &ProvingKey<C>,
-        advice_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
-        instance_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
+        advice_polys: &[Vec<Column<C::ScalarExt, Coeff>>],
+        instance_polys: &[Vec<Column<C::ScalarExt, Coeff>>],
         challenges: &[C::ScalarExt],
         y: C::ScalarExt,
         beta: C::ScalarExt,
@@ -785,14 +795,14 @@ impl<C: CurveAffine> Evaluator<C> {
 
         // Spill every advice / instance coset to disk a part at a time (peak = one
         // column), instead of materialising them all in RAM.
-        let spill = |poly: &Polynomial<C::ScalarExt, Coeff>| SpilledCoset::create(dir, domain, poly);
+        let spill = |poly: Column<C::ScalarExt, Coeff>| SpilledCoset::create(dir, domain, poly);
         let advice_d: Vec<Vec<SpilledCoset>> = advice_polys
             .iter()
-            .map(|aps| aps.iter().map(spill).collect::<std::io::Result<_>>())
+            .map(|aps| aps.iter().copied().map(spill).collect::<std::io::Result<_>>())
             .collect::<std::io::Result<_>>()?;
         let instance_d: Vec<Vec<SpilledCoset>> = instance_polys
             .iter()
-            .map(|ips| ips.iter().map(spill).collect::<std::io::Result<_>>())
+            .map(|ips| ips.iter().copied().map(spill).collect::<std::io::Result<_>>())
             .collect::<std::io::Result<_>>()?;
 
         let poly = |values| Polynomial::<C::ScalarExt, ExtendedLagrangeCoeff> {
@@ -836,23 +846,23 @@ impl<C: CurveAffine> Evaluator<C> {
             // Spill the per-instance product / permuted cosets (one at a time).
             let shuffle_d: Vec<SpilledCoset> = shuffles_inst
                 .iter()
-                .map(|sh| spill(&sh.product_poly))
+                .map(|sh| spill(sh.product_poly.column()))
                 .collect::<std::io::Result<_>>()?;
             #[allow(clippy::type_complexity)]
             let lookup_d: Vec<(SpilledCoset, SpilledCoset, SpilledCoset)> = lookups_inst
                 .iter()
                 .map(|lk| {
                     Ok((
-                        spill(&lk.product_poly)?,
-                        spill(&lk.permuted_input_poly)?,
-                        spill(&lk.permuted_table_poly)?,
+                        spill(lk.product_poly.column())?,
+                        spill(lk.permuted_input_poly.column())?,
+                        spill(lk.permuted_table_poly.column())?,
                     ))
                 })
                 .collect::<std::io::Result<_>>()?;
             let sets = &permutation.sets;
             let ppc_d: Vec<SpilledCoset> = sets
                 .iter()
-                .map(|set| spill(&set.permutation_product_poly))
+                .map(|set| spill(set.permutation_product_poly.column()))
                 .collect::<std::io::Result<_>>()?;
             let chunk_len = pk.vk.cs.degree() - 2;
             let last_rotation = Rotation(-((blinding_factors + 1) as i32));
@@ -1071,8 +1081,8 @@ impl<C: CurveAffine> Evaluator<C> {
     pub(in crate::plonk) fn evaluate_h(
         &self,
         pk: &ProvingKey<C>,
-        advice_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
-        instance_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
+        advice_polys: &[Vec<Column<C::ScalarExt, Coeff>>],
+        instance_polys: &[Vec<Column<C::ScalarExt, Coeff>>],
         challenges: &[C::ScalarExt],
         y: C::ScalarExt,
         beta: C::ScalarExt,
@@ -1101,7 +1111,7 @@ impl<C: CurveAffine> Evaluator<C> {
             .map(|advice_polys| {
                 advice_polys
                     .iter()
-                    .map(|poly| domain.coeff_to_extended(poly.clone()))
+                    .map(|&poly| extended(domain, poly))
                     .collect()
             })
             .collect();
@@ -1110,7 +1120,7 @@ impl<C: CurveAffine> Evaluator<C> {
             .map(|instance_polys| {
                 instance_polys
                     .iter()
-                    .map(|poly| domain.coeff_to_extended(poly.clone()))
+                    .map(|&poly| extended(domain, poly))
                     .collect()
             })
             .collect();
@@ -1174,7 +1184,7 @@ impl<C: CurveAffine> Evaluator<C> {
                     Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>,
                 > = sets
                     .iter()
-                    .map(|set| domain.coeff_to_extended(set.permutation_product_poly.clone()))
+                    .map(|set| extended(domain, set.permutation_product_poly.column()))
                     .collect();
 
                 let first_set_permutation_product_coset =
@@ -1257,15 +1267,9 @@ impl<C: CurveAffine> Evaluator<C> {
                 // Polynomials required for this lookup.
                 // Calculated here so these only have to be kept in memory for the short time
                 // they are actually needed.
-                let product_coset = pk.vk.domain.coeff_to_extended(lookup.product_poly.clone());
-                let permuted_input_coset = pk
-                    .vk
-                    .domain
-                    .coeff_to_extended(lookup.permuted_input_poly.clone());
-                let permuted_table_coset = pk
-                    .vk
-                    .domain
-                    .coeff_to_extended(lookup.permuted_table_poly.clone());
+                let product_coset = extended(domain, lookup.product_poly.column());
+                let permuted_input_coset = extended(domain, lookup.permuted_input_poly.column());
+                let permuted_table_coset = extended(domain, lookup.permuted_table_poly.column());
 
                 // Lookup constraints
                 parallelize(&mut values, |values, start| {
@@ -1329,7 +1333,7 @@ impl<C: CurveAffine> Evaluator<C> {
 
             // Shuffle constraints
             for (n, shuffle) in shuffles.iter().enumerate() {
-                let product_coset = pk.vk.domain.coeff_to_extended(shuffle.product_poly.clone());
+                let product_coset = extended(domain, shuffle.product_poly.column());
 
                 // Shuffle constraints
                 parallelize(&mut values, |values, start| {
@@ -1414,8 +1418,8 @@ pub fn ss_bench_quotient<C: CurveAffine>(
     tile: usize,
     dir: &std::path::Path,
 ) -> Vec<u8> {
-    let advice_slices: Vec<&[Polynomial<C::ScalarExt, Coeff>]> = vec![advice];
-    let instance_slices: Vec<&[Polynomial<C::ScalarExt, Coeff>]> = vec![&[]];
+    let advice_slices = vec![Column::all(advice, None)];
+    let instance_slices = vec![vec![]];
     let lookups: Vec<Vec<lookup::prover::Committed<C>>> = vec![vec![]];
     let shuffles: Vec<Vec<shuffle::prover::Committed<C>>> = vec![vec![]];
     let permutations: Vec<permutation::prover::Committed<C>> =
@@ -1680,9 +1684,9 @@ pub(crate) fn evaluate<F: Field, B: LagrangeBasis>(
     expression: &ExpressionBack<F>,
     size: usize,
     rot_scale: i32,
-    fixed: &[Polynomial<F, B>],
-    advice: &[Polynomial<F, B>],
-    instance: &[Polynomial<F, B>],
+    fixed: &[Cow<Polynomial<F, B>>],
+    advice: &[Cow<Polynomial<F, B>>],
+    instance: &[Cow<Polynomial<F, B>>],
     challenges: &[F],
 ) -> Vec<F> {
     let mut values = vec![F::ZERO; size];

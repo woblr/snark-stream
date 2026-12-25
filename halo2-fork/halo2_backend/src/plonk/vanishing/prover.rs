@@ -9,9 +9,9 @@ use rand_core::{RngCore, SeedableRng};
 
 use super::Argument;
 use crate::{
-    arithmetic::{eval_polynomial, parallelize, powers, CurveAffine},
+    arithmetic::{parallelize, powers, CurveAffine},
     multicore::current_num_threads,
-    plonk::ChallengeX,
+    plonk::{ChallengeX, ProvingKey},
     poly::{
         commitment::{Blind, ParamsProver},
         spilled::{SpilledCoset, StoredPoly},
@@ -21,7 +21,7 @@ use crate::{
 };
 
 pub(in crate::plonk) struct Committed<C: CurveAffine> {
-    random_poly: Polynomial<C::Scalar, Coeff>,
+    random_poly: StoredPoly<C::Scalar, Coeff>,
 }
 
 /// The numerator of the quotient over the extended domain, before the division by
@@ -61,10 +61,11 @@ impl<C: CurveAffine> Argument<C> {
     >(
         engine: &impl MsmAccel<C>,
         params: &P,
-        domain: &EvaluationDomain<C::Scalar>,
+        pk: &ProvingKey<C>,
         mut rng: R,
         transcript: &mut T,
     ) -> Result<Committed<C>, Error> {
+        let domain = &pk.vk.domain;
         // Sample a random polynomial of degree n - 1
         let n = 1usize << domain.k() as usize;
         let mut rand_vec = vec![C::Scalar::ZERO; n];
@@ -106,7 +107,9 @@ impl<C: CurveAffine> Argument<C> {
             .to_affine();
         transcript.write_point(c)?;
 
-        Ok(Committed { random_poly })
+        Ok(Committed {
+            random_poly: pk.store(random_poly)?,
+        })
     }
 }
 
@@ -203,7 +206,7 @@ impl<C: CurveAffine> Constructed<C> {
             piece.column().add_scaled_to(&mut h_poly, power_of_xn)?;
         }
 
-        let random_eval = eval_polynomial(&self.committed.random_poly, *x);
+        let random_eval = self.committed.random_poly.column().eval(*x)?;
         transcript.write_scalar(random_eval)?;
 
         Ok(Evaluated {
@@ -225,7 +228,7 @@ impl<C: CurveAffine> Evaluated<C> {
             }))
             .chain(Some(ProverQuery {
                 point: *x,
-                poly: (&self.committed.random_poly).into(),
+                poly: self.committed.random_poly.column(),
             }))
     }
 }

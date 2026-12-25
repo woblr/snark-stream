@@ -12,7 +12,7 @@ mod verifier {
     pub use halo2_backend::plonk::verifier::verify_proof_multi;
 }
 
-use halo2_frontend::circuit::compile_circuit;
+use halo2_frontend::circuit::compile_constraint_system;
 pub use keygen::{keygen_pk, keygen_pk_custom, keygen_vk, keygen_vk_custom};
 
 pub use prover::{create_proof, create_proof_with_engine};
@@ -51,7 +51,7 @@ pub fn vk_read<C: SerdeCurveAffine, R: io::Read, ConcreteCircuit: Circuit<C::Sca
 where
     C::Scalar: SerdePrimeField + FromUniformBytes<64>,
 {
-    let (_, _, cs) = compile_circuit(k, circuit, compress_selectors)
+    let cs = compile_constraint_system(k, circuit, compress_selectors)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
     let cs_mid: ConstraintSystemMid<_> = cs.into();
     VerifyingKey::read(reader, format, cs_mid.into())
@@ -79,14 +79,14 @@ pub fn pk_read<C: SerdeCurveAffine, R: io::Read, ConcreteCircuit: Circuit<C::Sca
 where
     C::Scalar: SerdePrimeField + FromUniformBytes<64>,
 {
-    let (_, _, cs) = compile_circuit(k, circuit, compress_selectors)
+    let cs = compile_constraint_system(k, circuit, compress_selectors)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
     let cs_mid: ConstraintSystemMid<_> = cs.into();
     ProvingKey::read(reader, format, cs_mid.into())
 }
 
-/// [`pk_read`], but moving the extended cosets, the bulk of the key, straight to
-/// scratch files in `dir`. The proofs it makes are the same.
+/// [`pk_read`], but moving the key straight to scratch files in `dir`, where the prover then
+/// keeps its own polynomials too. The proofs it makes are the same.
 pub fn pk_read_spilled<C: SerdeCurveAffine, R: io::Read, ConcreteCircuit: Circuit<C::Scalar>>(
     reader: &mut R,
     format: SerdeFormat,
@@ -98,7 +98,7 @@ pub fn pk_read_spilled<C: SerdeCurveAffine, R: io::Read, ConcreteCircuit: Circui
 where
     C::Scalar: SerdePrimeField + FromUniformBytes<64>,
 {
-    let (_, _, cs) = compile_circuit(k, circuit, compress_selectors)
+    let cs = compile_constraint_system(k, circuit, compress_selectors)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
     let cs_mid: ConstraintSystemMid<_> = cs.into();
     ProvingKey::read_spilled(reader, format, cs_mid.into(), dir)

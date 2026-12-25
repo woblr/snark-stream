@@ -1,17 +1,19 @@
 use super::super::ProvingKey;
 use super::Argument;
-use crate::plonk::evaluation::evaluate;
+use crate::plonk::{evaluation::evaluate, load_queried};
 use crate::{
-    arithmetic::{eval_polynomial, parallelize, CurveAffine},
+    arithmetic::{parallelize, CurveAffine},
     plonk::circuit::ExpressionBack,
     plonk::{ChallengeGamma, ChallengeTheta, ChallengeX, Error},
     poly::{
         commitment::{Blind, Params},
+        spilled::{Column, StoredPoly},
         Coeff, EvaluationDomain, LagrangeCoeff, Polynomial, ProverQuery,
     },
     transcript::{EncodedChallenge, TranscriptWrite},
 };
 use group::{ff::BatchInvert, ff::WithSmallOrderMulGroup, Curve};
+use halo2_middleware::circuit::Any;
 use halo2_middleware::poly::Rotation;
 use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
 use rand_core::RngCore;
@@ -28,7 +30,7 @@ struct Compressed<C: CurveAffine> {
 
 #[derive(Debug)]
 pub(in crate::plonk) struct Committed<C: CurveAffine> {
-    pub(in crate::plonk) product_poly: Polynomial<C::Scalar, Coeff>,
+    pub(in crate::plonk) product_poly: StoredPoly<C::Scalar, Coeff>,
 }
 
 pub(in crate::plonk) struct Evaluated<C: CurveAffine> {
@@ -46,8 +48,8 @@ fn shuffle_compress<'a, 'params: 'a, F: WithSmallOrderMulGroup<3>, C, P: Params<
     params: &P,
     domain: &EvaluationDomain<C::Scalar>,
     theta: ChallengeTheta<C>,
-    advice_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
-    instance_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
+    advice_values: &[Column<C::Scalar, LagrangeCoeff>],
+    instance_values: &[Column<C::Scalar, LagrangeCoeff>],
     challenges: &'a [C::Scalar],
 ) -> Result<Compressed<C>, Error>
 where
@@ -56,7 +58,9 @@ where
 {
     // Closure to get values of expressions and compress them
     let compress_expressions = |expressions: &[ExpressionBack<C::Scalar>]| {
-        let fixed_values = pk.fixed_values_for(expressions)?;
+        let fixed_values = load_queried(&pk.fixed_values(), Any::Fixed, expressions)?;
+        let advice_values = load_queried(advice_values, Any::Advice, expressions)?;
+        let instance_values = load_queried(instance_values, Any::Instance, expressions)?;
         let compressed_expression = expressions
             .iter()
             .map(|expression| {
@@ -65,8 +69,8 @@ where
                     params.n() as usize,
                     1,
                     &fixed_values,
-                    advice_values,
-                    instance_values,
+                    &advice_values,
+                    &instance_values,
                     challenges,
                 ))
             })
@@ -110,8 +114,8 @@ pub(in crate::plonk) fn shuffle_commit_product<
     domain: &EvaluationDomain<C::Scalar>,
     theta: ChallengeTheta<C>,
     gamma: ChallengeGamma<C>,
-    advice_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
-    instance_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
+    advice_values: &[Column<C::Scalar, LagrangeCoeff>],
+    instance_values: &[Column<C::Scalar, LagrangeCoeff>],
     challenges: &'a [C::Scalar],
     mut rng: R,
     transcript: &mut T,
@@ -195,7 +199,9 @@ where
     // Hash product commitment
     transcript.write_point(product_commitment)?;
 
-    Ok(Committed::<C> { product_poly: z })
+    Ok(Committed::<C> {
+        product_poly: pk.store(z)?,
+    })
 }
 
 impl<C: CurveAffine> Committed<C> {
@@ -208,8 +214,8 @@ impl<C: CurveAffine> Committed<C> {
         let domain = &pk.vk.domain;
         let x_next = domain.rotate_omega(*x, Rotation::next());
 
-        let product_eval = eval_polynomial(&self.product_poly, *x);
-        let product_next_eval = eval_polynomial(&self.product_poly, x_next);
+        let product_eval = self.product_poly.column().eval(*x)?;
+        let product_next_eval = self.product_poly.column().eval(x_next)?;
 
         // Hash each advice evaluation
         for eval in iter::empty()
@@ -235,12 +241,12 @@ impl<C: CurveAffine> Evaluated<C> {
             // Open shuffle product commitments at x
             .chain(Some(ProverQuery {
                 point: *x,
-                poly: (&self.constructed.product_poly).into(),
+                poly: self.constructed.product_poly.column(),
             }))
             // Open shuffle product commitments at x_next
             .chain(Some(ProverQuery {
                 point: x_next,
-                poly: (&self.constructed.product_poly).into(),
+                poly: self.constructed.product_poly.column(),
             }))
     }
 }

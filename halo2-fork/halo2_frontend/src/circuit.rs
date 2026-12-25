@@ -116,6 +116,152 @@ pub fn compile_circuit<F: Field, ConcreteCircuit: Circuit<F>>(
     ))
 }
 
+/// The constraint system [`compile_circuit`] returns, without the rest of its work: the
+/// circuit is synthesized only if it has selectors, and only their activations are kept,
+/// not the fixed columns or the copy constraints.
+pub fn compile_constraint_system<F: Field, ConcreteCircuit: Circuit<F>>(
+    k: u32,
+    circuit: &ConcreteCircuit,
+    compress_selectors: bool,
+) -> Result<ConstraintSystem<F>, Error> {
+    let n = 2usize.pow(k);
+
+    let mut cs = ConstraintSystem::default();
+    #[cfg(feature = "circuit-params")]
+    let config = ConcreteCircuit::configure_with_params(&mut cs, circuit.params());
+    #[cfg(not(feature = "circuit-params"))]
+    let config = ConcreteCircuit::configure(&mut cs);
+    let cs = cs;
+
+    if n < cs.minimum_rows() {
+        return Err(Error::not_enough_rows_available(k));
+    }
+
+    let mut assembly = SelectorCollection {
+        k,
+        selectors: vec![vec![false; n]; cs.num_selectors],
+        usable_rows: ..n - (cs.blinding_factors() + 1),
+    };
+    if cs.num_selectors > 0 {
+        ConcreteCircuit::FloorPlanner::synthesize(
+            &mut assembly,
+            circuit,
+            config,
+            cs.constants.clone(),
+        )?;
+    }
+
+    let (cs, _) = if compress_selectors {
+        cs.compress_selectors(assembly.selectors)
+    } else {
+        cs.directly_convert_selectors_to_fixed(assembly.selectors)
+    };
+    Ok(cs)
+}
+
+/// Which rows each selector is enabled on, and nothing else about a circuit.
+struct SelectorCollection {
+    k: u32,
+    selectors: Vec<Vec<bool>>,
+    usable_rows: RangeTo<usize>,
+}
+
+impl<F: Field> Assignment<F> for SelectorCollection {
+    fn enter_region<NR, N>(&mut self, _: N)
+    where
+        NR: Into<String>,
+        N: FnOnce() -> NR,
+    {
+    }
+
+    fn exit_region(&mut self) {}
+
+    fn enable_selector<A, AR>(&mut self, _: A, selector: &Selector, row: usize) -> Result<(), Error>
+    where
+        A: FnOnce() -> AR,
+        AR: Into<String>,
+    {
+        if !self.usable_rows.contains(&row) {
+            return Err(Error::not_enough_rows_available(self.k));
+        }
+        self.selectors[selector.0][row] = true;
+        Ok(())
+    }
+
+    fn annotate_column<A, AR>(&mut self, _: A, _: Column<Any>)
+    where
+        A: FnOnce() -> AR,
+        AR: Into<String>,
+    {
+    }
+
+    fn query_instance(&self, _: Column<Instance>, row: usize) -> Result<Value<F>, Error> {
+        if !self.usable_rows.contains(&row) {
+            return Err(Error::not_enough_rows_available(self.k));
+        }
+        // There is no instance in this context.
+        Ok(Value::unknown())
+    }
+
+    fn assign_advice<V, VR, A, AR>(
+        &mut self,
+        _: A,
+        _: Column<Advice>,
+        _: usize,
+        _: V,
+    ) -> Result<(), Error>
+    where
+        V: FnOnce() -> Value<VR>,
+        VR: Into<Assigned<F>>,
+        A: FnOnce() -> AR,
+        AR: Into<String>,
+    {
+        Ok(())
+    }
+
+    fn assign_fixed<V, VR, A, AR>(
+        &mut self,
+        _: A,
+        _: Column<Fixed>,
+        _: usize,
+        _: V,
+    ) -> Result<(), Error>
+    where
+        V: FnOnce() -> Value<VR>,
+        VR: Into<Assigned<F>>,
+        A: FnOnce() -> AR,
+        AR: Into<String>,
+    {
+        Ok(())
+    }
+
+    fn copy(&mut self, _: Column<Any>, _: usize, _: Column<Any>, _: usize) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn fill_from_row(
+        &mut self,
+        _: Column<Fixed>,
+        _: usize,
+        _: Value<Assigned<F>>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn get_challenge(&self, _: Challenge) -> Value<F> {
+        Value::unknown()
+    }
+
+    fn push_namespace<NR, N>(&mut self, _: N)
+    where
+        NR: Into<String>,
+        N: FnOnce() -> NR,
+    {
+    }
+
+    fn pop_namespace(&mut self, _: Option<String>) {}
+}
+
 struct WitnessCollection<'a, F: Field> {
     k: u32,
     current_phase: sealed::Phase,
@@ -939,5 +1085,99 @@ impl<'a, F: Field, L: Layouter<F> + 'a> Drop for NamespacedLayouter<'a, F, L> {
         };
 
         self.get_root().pop_namespace(gadget_name);
+    }
+}
+
+#[cfg(test)]
+mod compile_tests {
+    use super::*;
+    use crate::plonk::{Constraints, Expression};
+    use halo2_middleware::poly::Rotation;
+    use halo2curves::pasta::Fp;
+
+    /// Selectors that can share a column, one that overlaps them, and a complex one used
+    /// in a lookup, next to fixed columns, a table, constants and copies.
+    #[derive(Clone)]
+    struct Selectors;
+
+    #[derive(Clone)]
+    struct Config {
+        advice: Column<Advice>,
+        fixed: Column<Fixed>,
+        simple: [Selector; 3],
+        complex: Selector,
+        table: TableColumn,
+    }
+
+    impl Circuit<Fp> for Selectors {
+        type Config = Config;
+        type FloorPlanner = SimpleFloorPlanner;
+        #[cfg(feature = "circuit-params")]
+        type Params = ();
+
+        fn without_witnesses(&self) -> Self {
+            self.clone()
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Config {
+            let config = Config {
+                advice: meta.advice_column(),
+                fixed: meta.fixed_column(),
+                simple: [(); 3].map(|_| meta.selector()),
+                complex: meta.complex_selector(),
+                table: meta.lookup_table_column(),
+            };
+            meta.enable_equality(config.advice);
+            meta.enable_constant(config.fixed);
+            for selector in config.simple {
+                meta.create_gate("gate", |meta| {
+                    let a = meta.query_advice(config.advice, Rotation::cur());
+                    let q = meta.query_selector(selector);
+                    Constraints::with_selector(q, [a.clone() * (a - Expression::Constant(Fp::ONE))])
+                });
+            }
+            meta.lookup("lookup", |meta| {
+                let a = meta.query_advice(config.advice, Rotation::cur());
+                vec![(meta.query_selector(config.complex) * a, config.table)]
+            });
+            config
+        }
+
+        fn synthesize(&self, config: Config, mut layouter: impl Layouter<Fp>) -> Result<(), Error> {
+            layouter.assign_table(
+                || "table",
+                |mut table| {
+                    (0..2).try_for_each(|i| {
+                        let value = || Value::known(Fp::from(i as u64));
+                        table.assign_cell(|| "", config.table, i, value)
+                    })
+                },
+            )?;
+            layouter.assign_region(
+                || "region",
+                |mut region| {
+                    config.simple[0].enable(&mut region, 0)?;
+                    config.simple[1].enable(&mut region, 1)?;
+                    config.simple[2].enable(&mut region, 1)?;
+                    config.complex.enable(&mut region, 2)?;
+                    for i in 0..3 {
+                        region.assign_advice(|| "", config.advice, i, || Value::known(Fp::ONE))?;
+                    }
+                    region
+                        .assign_advice_from_constant(|| "", config.advice, 3, Fp::ONE)
+                        .map(|_| ())
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn constraint_system_matches_compile_circuit() {
+        for compress in [true, false] {
+            let (_, _, expected) = compile_circuit::<Fp, _>(5, &Selectors, compress).unwrap();
+            let cs = compile_constraint_system::<Fp, _>(5, &Selectors, compress).unwrap();
+            assert_eq!(format!("{cs:?}"), format!("{expected:?}"));
+        }
+        assert!(compile_constraint_system::<Fp, _>(2, &Selectors, true).is_err());
     }
 }

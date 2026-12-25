@@ -158,13 +158,14 @@ impl SpilledCoset {
     pub(crate) fn create<F: WithSmallOrderMulGroup<3>>(
         dir: &std::path::Path,
         domain: &EvaluationDomain<F>,
-        poly: &Polynomial<F, Coeff>,
+        poly: Column<F, Coeff>,
     ) -> std::io::Result<Self> {
         Ok(Self {
             dir: dir.to_path_buf(),
             parts: (0..domain.extended_parts())
                 .map(|part| {
-                    SpilledPoly::create(dir, &domain.coeff_to_extended_part(poly.clone(), part))
+                    let poly = poly.load()?.into_owned();
+                    SpilledPoly::create(dir, &domain.coeff_to_extended_part(poly, part))
                 })
                 .collect::<std::io::Result<_>>()?,
         })
@@ -248,6 +249,16 @@ impl SpilledCoset {
 pub(crate) enum StoredPoly<F, B> {
     Resident(Polynomial<F, B>),
     Spilled(SpilledPoly),
+}
+
+impl<F: PrimeField, B: Clone + Send + Sync> StoredPoly<F, B> {
+    /// The polynomial in RAM, no longer on disk if it was.
+    pub(crate) fn into_poly(self) -> std::io::Result<Polynomial<F, B>> {
+        match self {
+            Self::Resident(poly) => Ok(poly),
+            Self::Spilled(_) => Ok(self.column().load()?.into_owned()),
+        }
+    }
 }
 
 impl<F, B> StoredPoly<F, B> {
@@ -405,7 +416,7 @@ mod tests {
             let domain = EvaluationDomain::<Fr>::new(j, 6);
             let poly = domain.coeff_from_vec((0..1 << 6).map(|_| Fr::random(OsRng)).collect());
             let whole = domain.coeff_to_extended(poly.clone());
-            let coset = SpilledCoset::create(&dir, &domain, &poly).unwrap();
+            let coset = SpilledCoset::create(&dir, &domain, (&poly).into()).unwrap();
             assert_eq!(coset.load::<Fr>().unwrap().values, whole.values);
 
             // Windows that wrap at either end, or are narrower than a row of parts, and
