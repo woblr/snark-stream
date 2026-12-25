@@ -228,6 +228,31 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
     }
 }
 
+/// Open a new, private scratch file in `dir` that vanishes when it is closed: the
+/// name is unique, so provers sharing a directory cannot touch each other's data,
+/// and it is unlinked at once, so its space is reclaimed even after an OOM kill.
+fn scratch_file(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("zk_ooc_{}_{}.bin", std::process::id(), id));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(f) => {
+                std::fs::remove_file(&path)?;
+                return Ok(f);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl<E, F: WithSmallOrderMulGroup<3>> Evaluator<E, F, ExtendedLagrangeCoeff> {
     /// Out-of-core twin of [`Evaluator::evaluate`] for the quotient (extended basis).
     /// Spills each registered coset to a scratch file and reads only the chunk window
@@ -253,16 +278,8 @@ impl<E, F: WithSmallOrderMulGroup<3>> Evaluator<E, F, ExtendedLagrangeCoeff> {
         let files: Vec<std::fs::File> = self
             .polys
             .iter()
-            .enumerate()
-            .map(|(i, poly)| {
-                let path = dir.join(format!("zk_ooc_{i}.bin"));
-                let f = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&path)
-                    .expect("create scratch");
+            .map(|poly| {
+                let f = scratch_file(dir).expect("create scratch");
                 let mut buf = vec![0u8; poly.len() * width];
                 for (v, c) in poly.values.iter().zip(buf.chunks_exact_mut(width)) {
                     c.copy_from_slice(v.to_repr().as_ref());
@@ -366,9 +383,6 @@ impl<E, F: WithSmallOrderMulGroup<3>> Evaluator<E, F, ExtendedLagrangeCoeff> {
             }
         });
 
-        for i in 0..self.polys.len() {
-            let _ = std::fs::remove_file(dir.join(format!("zk_ooc_{i}.bin")));
-        }
         result
     }
 }

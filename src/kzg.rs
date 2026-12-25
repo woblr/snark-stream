@@ -88,8 +88,8 @@ mod tests {
             let (comm, _) = Kzg::commit(&powers, &poly, None, None).unwrap();
 
             // Persist the SRS powers and the coefficients, then commit out of core.
-            let srs_path = dir.join(format!("ss_kzg_srs_{deg}"));
-            let coeff_path = dir.join(format!("ss_kzg_coeff_{deg}"));
+            let srs_path = dir.join(format!("ss_kzg_srs_{}_{deg}", std::process::id()));
+            let coeff_path = dir.join(format!("ss_kzg_coeff_{}_{deg}", std::process::id()));
             write_points(&srs_path, &pp.powers_of_g[..n]).unwrap();
             write_scalars(&coeff_path, &coeffs).unwrap();
 

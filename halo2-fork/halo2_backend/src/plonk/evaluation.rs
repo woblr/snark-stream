@@ -49,19 +49,14 @@ struct ReprCoset {
 }
 
 impl ReprCoset {
-    fn create<F: PrimeField>(path: &std::path::Path, vals: &[F]) -> std::io::Result<Self> {
+    fn create<F: PrimeField>(dir: &std::path::Path, vals: &[F]) -> std::io::Result<Self> {
         use std::io::Write;
         let width = F::Repr::default().as_ref().len();
         let mut buf = vec![0u8; vals.len() * width];
         for (v, c) in vals.iter().zip(buf.chunks_exact_mut(width)) {
             c.copy_from_slice(v.to_repr().as_ref());
         }
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
+        let mut f = halo2_stream::disk::scratch_file(dir)?;
         f.write_all(&buf)?;
         Ok(Self {
             f,
@@ -812,30 +807,17 @@ impl<C: CurveAffine> Evaluator<C> {
 
         // Spill every advice / instance coset to disk one at a time (peak = one
         // coset), instead of materialising them all in RAM.
-        let spill = |tag: &str, ii: usize, j: usize, poly: &Polynomial<C::ScalarExt, Coeff>| {
-            let path = dir.join(format!("ss_h_{tag}_{ii}_{j}.bin"));
+        let spill = |poly: &Polynomial<C::ScalarExt, Coeff>| {
             let ext = domain.coeff_to_extended(poly.clone());
-            ReprCoset::create(&path, &ext.values)
+            ReprCoset::create(dir, &ext.values)
         };
         let advice_d: Vec<Vec<ReprCoset>> = advice_polys
             .iter()
-            .enumerate()
-            .map(|(ii, aps)| {
-                aps.iter()
-                    .enumerate()
-                    .map(|(j, p)| spill("adv", ii, j, p))
-                    .collect::<std::io::Result<_>>()
-            })
+            .map(|aps| aps.iter().map(spill).collect::<std::io::Result<_>>())
             .collect::<std::io::Result<_>>()?;
         let instance_d: Vec<Vec<ReprCoset>> = instance_polys
             .iter()
-            .enumerate()
-            .map(|(ii, ips)| {
-                ips.iter()
-                    .enumerate()
-                    .map(|(j, p)| spill("ins", ii, j, p))
-                    .collect::<std::io::Result<_>>()
-            })
+            .map(|ips| ips.iter().map(spill).collect::<std::io::Result<_>>())
             .collect::<std::io::Result<_>>()?;
 
         // Window of a resident (proving-key) coset.
@@ -859,13 +841,7 @@ impl<C: CurveAffine> Evaluator<C> {
 
         // The output accumulator, streamed to disk a tile at a time.
         let width = <C::ScalarExt as PrimeField>::Repr::default().as_ref().len();
-        let out_path = dir.join("ss_h_values.bin");
-        let out_f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&out_path)?;
+        let out_f = halo2_stream::disk::scratch_file(dir)?;
         out_f.set_len((size * width) as u64)?;
 
         let trace = std::env::var("SS_RSS_TRACE").is_ok();
@@ -876,49 +852,33 @@ impl<C: CurveAffine> Evaluator<C> {
             );
         }
 
-        for (ii, ((((advice_d, instance_d), permutation), shuffles_inst), lookups_inst)) in advice_d
+        for ((((advice_d, instance_d), permutation), shuffles_inst), lookups_inst) in advice_d
             .iter()
             .zip(instance_d.iter())
             .zip(permutations.iter())
             .zip(shuffles.iter())
             .zip(lookups.iter())
-            .enumerate()
         {
             // Spill the per-instance product / permuted cosets (one at a time).
             let shuffle_d: Vec<ReprCoset> = shuffles_inst
                 .iter()
-                .enumerate()
-                .map(|(n, sh)| {
-                    let path = dir.join(format!("ss_h_shp_{ii}_{n}.bin"));
-                    ReprCoset::create(&path, &domain.coeff_to_extended(sh.product_poly.clone()).values)
-                })
+                .map(|sh| spill(&sh.product_poly))
                 .collect::<std::io::Result<_>>()?;
             #[allow(clippy::type_complexity)]
             let lookup_d: Vec<(ReprCoset, ReprCoset, ReprCoset)> = lookups_inst
                 .iter()
-                .enumerate()
-                .map(|(n, lk)| {
-                    let pr = dir.join(format!("ss_h_lkp_{ii}_{n}.bin"));
-                    let pin = dir.join(format!("ss_h_lki_{ii}_{n}.bin"));
-                    let pta = dir.join(format!("ss_h_lkt_{ii}_{n}.bin"));
+                .map(|lk| {
                     Ok((
-                        ReprCoset::create(&pr, &domain.coeff_to_extended(lk.product_poly.clone()).values)?,
-                        ReprCoset::create(&pin, &domain.coeff_to_extended(lk.permuted_input_poly.clone()).values)?,
-                        ReprCoset::create(&pta, &domain.coeff_to_extended(lk.permuted_table_poly.clone()).values)?,
+                        spill(&lk.product_poly)?,
+                        spill(&lk.permuted_input_poly)?,
+                        spill(&lk.permuted_table_poly)?,
                     ))
                 })
                 .collect::<std::io::Result<_>>()?;
             let sets = &permutation.sets;
             let ppc_d: Vec<ReprCoset> = sets
                 .iter()
-                .enumerate()
-                .map(|(n, set)| {
-                    let path = dir.join(format!("ss_h_ppc_{ii}_{n}.bin"));
-                    ReprCoset::create(
-                        &path,
-                        &domain.coeff_to_extended(set.permutation_product_poly.clone()).values,
-                    )
-                })
+                .map(|set| spill(&set.permutation_product_poly))
                 .collect::<std::io::Result<_>>()?;
             let chunk_len = pk.vk.cs.degree() - 2;
             let last_rotation = Rotation(-((blinding_factors + 1) as i32));
@@ -1143,18 +1103,6 @@ impl<C: CurveAffine> Evaluator<C> {
                 Option::<C::ScalarExt>::from(C::ScalarExt::from_repr(repr)).expect("canonical repr")
             })
             .collect();
-        let _ = std::fs::remove_file(&out_path);
-        for e in std::fs::read_dir(dir)? {
-            let path = e?.path();
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("ss_h_") && n.ends_with(".bin"))
-            {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-
         Ok(Polynomial {
             values,
             _marker: std::marker::PhantomData,
