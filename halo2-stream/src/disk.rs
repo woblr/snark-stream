@@ -17,8 +17,8 @@ use std::path::Path;
 
 use halo2curves::bn256::Fr;
 
-pub use crate::records::scratch_file;
 use crate::records::{read_at, write_at, FR_SZ};
+pub use crate::records::{scratch_file, write_back_at};
 
 /// An extended coset of `size` `Fr` records on disk (raw 32-byte records). Windows
 /// are read on demand; the struct itself holds only the file handle and the length.

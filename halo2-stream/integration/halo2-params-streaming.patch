@@ -3342,10 +3342,10 @@ index 56b5f3e..e4dcdc9 100644
          PolynomialPointer { poly: self.poly }
 diff --git a/halo2_backend/src/poly/spilled.rs b/halo2_backend/src/poly/spilled.rs
 new file mode 100644
-index 0000000..b0ab1ae
+index 0000000..0a92c4f
 --- /dev/null
 +++ b/halo2_backend/src/poly/spilled.rs
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,494 @@
 +//! snark-stream: polynomials kept in scratch files, and columns that may live either
 +//! there or in RAM.
 +
@@ -3419,7 +3419,6 @@ index 0000000..b0ab1ae
 +    }
 +
 +    pub(crate) fn write_at<F: PrimeField>(&self, start: usize, vals: &[F]) -> std::io::Result<()> {
-+        use std::os::unix::fs::FileExt;
 +        let mut buf = vec![0u8; vals.len().min(Self::CHUNK) * self.width];
 +        for (n, chunk) in vals.chunks(Self::CHUNK).enumerate() {
 +            let bytes = &mut buf[..chunk.len() * self.width];
@@ -3427,7 +3426,7 @@ index 0000000..b0ab1ae
 +                c.copy_from_slice(v.to_repr().as_ref());
 +            }
 +            let off = start + n * Self::CHUNK;
-+            self.f.write_all_at(bytes, (off * self.width) as u64)?;
++            halo2_stream::disk::write_back_at(&self.f, bytes, (off * self.width) as u64)?;
 +        }
 +        Ok(())
 +    }

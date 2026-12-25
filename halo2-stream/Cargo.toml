@@ -12,3 +12,6 @@ publish = false
 # patched halo2 uses (else trait impls won't line up across the boundary).
 halo2curves = { version = "0.7.0", default-features = false }
 rayon = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

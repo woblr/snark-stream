@@ -44,7 +44,7 @@ pub(crate) fn write_mapped_at(
         for (i, (v, rec)) in chunk.iter().zip(bytes.chunks_exact_mut(FR_SZ)).enumerate() {
             rec.copy_from_slice(&f(start + i, *v).to_raw_bytes());
         }
-        file.write_all_at(bytes, ((off + start) * FR_SZ) as u64)?;
+        write_back_at(file, bytes, ((off + start) * FR_SZ) as u64)?;
     }
     Ok(())
 }
@@ -52,6 +52,54 @@ pub(crate) fn write_mapped_at(
 /// Write `vals` as consecutive records starting at record `off`.
 pub(crate) fn write_at(file: &File, off: usize, vals: &[Fr]) -> io::Result<()> {
     write_mapped_at(file, off, vals, |_, v| v)
+}
+
+/// `write_all_at`, without leaving the data to pile up as dirty pages.
+///
+/// Those count against a memory cgroup, and unlike clean ones cannot be dropped to make
+/// room. A disk slower than the prover lets them fill the limit, and the kernel then
+/// kills a process that is itself using next to nothing. So writeback starts at once, and
+/// each file waits for its previous few megabytes before going on.
+pub fn write_back_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    file.write_all_at(bytes, offset)?;
+    #[cfg(target_os = "linux")]
+    {
+        use libc::{
+            SYNC_FILE_RANGE_WAIT_AFTER, SYNC_FILE_RANGE_WAIT_BEFORE, SYNC_FILE_RANGE_WRITE,
+        };
+        const WINDOW: u64 = 4 << 20;
+        let end = offset + bytes.len() as u64;
+        sync_range(file, offset, end, SYNC_FILE_RANGE_WRITE)?;
+        if offset / WINDOW != end / WINDOW {
+            let start = (offset / WINDOW).saturating_sub(1) * WINDOW;
+            let wait = SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WAIT_AFTER;
+            sync_range(file, start, end, wait | SYNC_FILE_RANGE_WRITE)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sync_range(file: &File, start: u64, end: u64, flags: libc::c_uint) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a system call on an open descriptor that touches no memory of ours.
+    let rc = unsafe {
+        libc::sync_file_range(file.as_raw_fd(), start as i64, (end - start) as i64, flags)
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        // Not every kernel or filesystem has it, and the data is written either way.
+        e if matches!(
+            e.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::ESPIPE)
+        ) =>
+        {
+            Ok(())
+        }
+        e => Err(e),
+    }
 }
 
 /// Open a new, private scratch file in `dir` that vanishes when it is closed.
