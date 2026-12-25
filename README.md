@@ -120,6 +120,7 @@ the same circuit, on GitHub's 4-core runners:
 | k | all in RAM | SRS on disk | SRS + key cosets on disk | proof |
 |---|-----------:|------------:|-------------------------:|-------|
 | 2^20 | 2747 MB | 2643 MB | **1141 MB** | identical, all verify |
+| 2^21 | 5461 MB | 5232 MB | **2224 MB** | identical, all verify |
 
 That is under half the RAM for the whole prover. What is left is mostly `O(2^k)`: the witness,
 the key's base-domain columns, and the quotient polynomial itself, so the prover is

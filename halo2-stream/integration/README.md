@@ -157,6 +157,7 @@ proofs identical and verified:
 | k | stock | stream | disk |
 |---|------:|-------:|-----:|
 | 2^20 | 2747 MB, 26 s | 2643 MB, 36 s | **1141 MB**, 37 s |
+| 2^21 | 5461 MB, 71 s | 5232 MB, 106 s | **2224 MB**, 108 s |
 
 ## Upstream zcash/halo2 (IPA)
 
