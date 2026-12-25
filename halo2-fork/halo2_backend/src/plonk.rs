@@ -10,7 +10,7 @@ use group::ff::{Field, FromUniformBytes, PrimeField};
 
 use crate::arithmetic::CurveAffine;
 use crate::helpers::{
-    polynomial_slice_byte_length, for_each_polynomial, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
+    polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
     SerdeFormat, SerdePrimeField,
 };
 use crate::plonk::circuit::{ExpressionBack, PinnedConstraintSystem};
@@ -297,14 +297,18 @@ impl<C: CurveAffine> ProvingKey<C> {
         ) -> io::Result<Vec<SpilledPoly>> {
             polys.iter().map(|p| SpilledPoly::create(dir, p)).collect()
         }
-        let mut spilled =
-            evaluation::SpilledKey::new(dir, &self.l0, &self.l_last, &self.l_active_row)?;
-        spilled.fixed_values = all(dir, &self.fixed_values)?;
-        spilled.fixed_polys = all(dir, &self.fixed_polys)?;
-        spilled.fixed_cosets = all(dir, &self.fixed_cosets)?;
-        spilled.permutations = all(dir, &self.permutation.permutations)?;
-        spilled.permutation_polys = all(dir, &self.permutation.polys)?;
-        spilled.permutation_cosets = all(dir, &self.permutation.cosets)?;
+        let spilled = evaluation::SpilledKey {
+            dir: dir.to_path_buf(),
+            l0: SpilledPoly::create(dir, &self.l0)?,
+            l_last: SpilledPoly::create(dir, &self.l_last)?,
+            l_active_row: SpilledPoly::create(dir, &self.l_active_row)?,
+            fixed_values: all(dir, &self.fixed_values)?,
+            fixed_polys: all(dir, &self.fixed_polys)?,
+            fixed_cosets: all(dir, &self.fixed_cosets)?,
+            permutations: all(dir, &self.permutation.permutations)?,
+            permutation_polys: all(dir, &self.permutation.polys)?,
+            permutation_cosets: all(dir, &self.permutation.cosets)?,
+        };
 
         for coset in [&mut self.l0, &mut self.l_last, &mut self.l_active_row] {
             coset.values = vec![];
@@ -482,7 +486,7 @@ where
     }
 
     /// [`Self::read`], with every polynomial going straight to a scratch file in `dir`
-    /// (see [`Self::spill`]): at most three of them are ever in RAM.
+    /// (see [`Self::spill`]), without any of them ever being in RAM.
     pub fn read_spilled<R: io::Read>(
         reader: &mut R,
         format: SerdeFormat,
@@ -490,27 +494,21 @@ where
         dir: &std::path::Path,
     ) -> io::Result<Self> {
         let vk = VerifyingKey::<C>::read::<R>(reader, format, cs)?;
-        let mut spilled = {
-            let l0 = Polynomial::<C::Scalar, _>::read(reader, format)?;
-            let l_last = Polynomial::read(reader, format)?;
-            let l_active_row = Polynomial::read(reader, format)?;
-            evaluation::SpilledKey::new(dir, &l0, &l_last, &l_active_row)?
-        };
         // In the order `Self::write` puts them.
-        for polys in [
-            &mut spilled.fixed_values,
-            &mut spilled.fixed_polys,
-            &mut spilled.fixed_cosets,
-            &mut spilled.permutations,
-            &mut spilled.permutation_polys,
-            &mut spilled.permutation_cosets,
-        ] {
-            // The basis only matters to the type of the polynomial dropped here.
-            for_each_polynomial::<_, C::Scalar, Coeff>(reader, format, |poly| {
-                polys.push(SpilledPoly::create(dir, &poly)?);
-                Ok(())
-            })?;
-        }
+        let one = |reader: &mut R| SpilledPoly::read::<R, C::Scalar>(reader, format, dir);
+        let all = |reader: &mut R| SpilledPoly::read_vec::<R, C::Scalar>(reader, format, dir);
+        let spilled = evaluation::SpilledKey {
+            dir: dir.to_path_buf(),
+            l0: one(reader)?,
+            l_last: one(reader)?,
+            l_active_row: one(reader)?,
+            fixed_values: all(reader)?,
+            fixed_polys: all(reader)?,
+            fixed_cosets: all(reader)?,
+            permutations: all(reader)?,
+            permutation_polys: all(reader)?,
+            permutation_cosets: all(reader)?,
+        };
         let ev = Evaluator::new(vk.cs());
         let empty = || Polynomial {
             values: vec![],

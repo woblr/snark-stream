@@ -22,52 +22,12 @@ index e46a42e..99b4922 100644
  
  [dev-dependencies]
  assert_matches = "1.5"
-diff --git a/halo2_backend/src/helpers.rs b/halo2_backend/src/helpers.rs
-index fa4936d..c24d355 100644
---- a/halo2_backend/src/helpers.rs
-+++ b/halo2_backend/src/helpers.rs
-@@ -106,13 +106,26 @@ pub(crate) fn read_polynomial_vec<R: io::Read, F: SerdePrimeField, B>(
-     reader: &mut R,
-     format: SerdeFormat,
- ) -> io::Result<Vec<Polynomial<F, B>>> {
-+    let mut polys = vec![];
-+    for_each_polynomial(reader, format, |poly| {
-+        polys.push(poly);
-+        Ok(())
-+    })?;
-+    Ok(polys)
-+}
-+
-+/// Reads a vector of polynomials from buffer, handing them over one at a time
-+pub(crate) fn for_each_polynomial<R: io::Read, F: SerdePrimeField, B>(
-+    reader: &mut R,
-+    format: SerdeFormat,
-+    mut f: impl FnMut(Polynomial<F, B>) -> io::Result<()>,
-+) -> io::Result<()> {
-     let mut len = [0u8; 4];
-     reader.read_exact(&mut len)?;
--    let len = u32::from_be_bytes(len);
--
--    (0..len)
--        .map(|_| Polynomial::<F, B>::read(reader, format))
--        .collect::<io::Result<Vec<_>>>()
-+    for _ in 0..u32::from_be_bytes(len) {
-+        f(Polynomial::read(reader, format)?)?;
-+    }
-+    Ok(())
- }
- 
- /// Writes a slice of polynomials to buffer
 diff --git a/halo2_backend/src/plonk.rs b/halo2_backend/src/plonk.rs
-index b98da02..e0a00a9 100644
+index b98da02..07b1eeb 100644
 --- a/halo2_backend/src/plonk.rs
 +++ b/halo2_backend/src/plonk.rs
-@@ -10,17 +10,20 @@ use group::ff::{Field, FromUniformBytes, PrimeField};
- 
- use crate::arithmetic::CurveAffine;
- use crate::helpers::{
--    polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
-+    polynomial_slice_byte_length, for_each_polynomial, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
+@@ -13,14 +13,17 @@ use crate::helpers::{
+     polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
      SerdeFormat, SerdePrimeField,
  };
 -use crate::plonk::circuit::PinnedConstraintSystem;
@@ -95,7 +55,7 @@ index b98da02..e0a00a9 100644
  /// This is a verifying key which allows for the verification of proofs for a
  /// particular circuit.
  #[derive(Clone, Debug)]
-@@ -272,6 +278,111 @@ pub struct ProvingKey<C: CurveAffine> {
+@@ -272,6 +278,115 @@ pub struct ProvingKey<C: CurveAffine> {
      fixed_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
      permutation: permutation::ProvingKey<C>,
      ev: Evaluator<C>,
@@ -118,14 +78,18 @@ index b98da02..e0a00a9 100644
 +        ) -> io::Result<Vec<SpilledPoly>> {
 +            polys.iter().map(|p| SpilledPoly::create(dir, p)).collect()
 +        }
-+        let mut spilled =
-+            evaluation::SpilledKey::new(dir, &self.l0, &self.l_last, &self.l_active_row)?;
-+        spilled.fixed_values = all(dir, &self.fixed_values)?;
-+        spilled.fixed_polys = all(dir, &self.fixed_polys)?;
-+        spilled.fixed_cosets = all(dir, &self.fixed_cosets)?;
-+        spilled.permutations = all(dir, &self.permutation.permutations)?;
-+        spilled.permutation_polys = all(dir, &self.permutation.polys)?;
-+        spilled.permutation_cosets = all(dir, &self.permutation.cosets)?;
++        let spilled = evaluation::SpilledKey {
++            dir: dir.to_path_buf(),
++            l0: SpilledPoly::create(dir, &self.l0)?,
++            l_last: SpilledPoly::create(dir, &self.l_last)?,
++            l_active_row: SpilledPoly::create(dir, &self.l_active_row)?,
++            fixed_values: all(dir, &self.fixed_values)?,
++            fixed_polys: all(dir, &self.fixed_polys)?,
++            fixed_cosets: all(dir, &self.fixed_cosets)?,
++            permutations: all(dir, &self.permutation.permutations)?,
++            permutation_polys: all(dir, &self.permutation.polys)?,
++            permutation_cosets: all(dir, &self.permutation.cosets)?,
++        };
 +
 +        for coset in [&mut self.l0, &mut self.l_last, &mut self.l_active_row] {
 +            coset.values = vec![];
@@ -207,7 +171,7 @@ index b98da02..e0a00a9 100644
  }
  
  impl<C: CurveAffine> ProvingKey<C>
-@@ -314,6 +425,12 @@ where
+@@ -314,6 +429,12 @@ where
      /// WITHOUT performing the expensive Montgomery reduction.
      /// Does so by first writing the verifying key and then serializing the rest of the data (in the form of field polynomials)
      pub fn write<W: io::Write>(&self, writer: &mut W, format: SerdeFormat) -> io::Result<()> {
@@ -220,7 +184,7 @@ index b98da02..e0a00a9 100644
          self.vk.write(writer, format)?;
          self.l0.write(writer, format)?;
          self.l_last.write(writer, format)?;
-@@ -360,6 +477,56 @@ where
+@@ -360,6 +481,50 @@ where
              fixed_cosets,
              permutation,
              ev,
@@ -229,7 +193,7 @@ index b98da02..e0a00a9 100644
 +    }
 +
 +    /// [`Self::read`], with every polynomial going straight to a scratch file in `dir`
-+    /// (see [`Self::spill`]): at most three of them are ever in RAM.
++    /// (see [`Self::spill`]), without any of them ever being in RAM.
 +    pub fn read_spilled<R: io::Read>(
 +        reader: &mut R,
 +        format: SerdeFormat,
@@ -237,27 +201,21 @@ index b98da02..e0a00a9 100644
 +        dir: &std::path::Path,
 +    ) -> io::Result<Self> {
 +        let vk = VerifyingKey::<C>::read::<R>(reader, format, cs)?;
-+        let mut spilled = {
-+            let l0 = Polynomial::<C::Scalar, _>::read(reader, format)?;
-+            let l_last = Polynomial::read(reader, format)?;
-+            let l_active_row = Polynomial::read(reader, format)?;
-+            evaluation::SpilledKey::new(dir, &l0, &l_last, &l_active_row)?
-+        };
 +        // In the order `Self::write` puts them.
-+        for polys in [
-+            &mut spilled.fixed_values,
-+            &mut spilled.fixed_polys,
-+            &mut spilled.fixed_cosets,
-+            &mut spilled.permutations,
-+            &mut spilled.permutation_polys,
-+            &mut spilled.permutation_cosets,
-+        ] {
-+            // The basis only matters to the type of the polynomial dropped here.
-+            for_each_polynomial::<_, C::Scalar, Coeff>(reader, format, |poly| {
-+                polys.push(SpilledPoly::create(dir, &poly)?);
-+                Ok(())
-+            })?;
-+        }
++        let one = |reader: &mut R| SpilledPoly::read::<R, C::Scalar>(reader, format, dir);
++        let all = |reader: &mut R| SpilledPoly::read_vec::<R, C::Scalar>(reader, format, dir);
++        let spilled = evaluation::SpilledKey {
++            dir: dir.to_path_buf(),
++            l0: one(reader)?,
++            l_last: one(reader)?,
++            l_active_row: one(reader)?,
++            fixed_values: all(reader)?,
++            fixed_polys: all(reader)?,
++            fixed_cosets: all(reader)?,
++            permutations: all(reader)?,
++            permutation_polys: all(reader)?,
++            permutation_cosets: all(reader)?,
++        };
 +        let ev = Evaluator::new(vk.cs());
 +        let empty = || Polynomial {
 +            values: vec![],
@@ -278,7 +236,7 @@ index b98da02..e0a00a9 100644
      }
  
 diff --git a/halo2_backend/src/plonk/evaluation.rs b/halo2_backend/src/plonk/evaluation.rs
-index 9e6dc0b..d553680 100644
+index 9e6dc0b..82b0b1e 100644
 --- a/halo2_backend/src/plonk/evaluation.rs
 +++ b/halo2_backend/src/plonk/evaluation.rs
 @@ -7,6 +7,7 @@ use crate::plonk::{
@@ -297,7 +255,7 @@ index 9e6dc0b..d553680 100644
  use halo2_middleware::poly::Rotation;
  
  use super::shuffle;
-@@ -23,6 +25,62 @@ fn get_rotation_idx(idx: usize, rot: i32, rot_scale: i32, isize: i32) -> usize {
+@@ -23,6 +25,38 @@ fn get_rotation_idx(idx: usize, rot: i32, rot_scale: i32, isize: i32) -> usize {
      (((idx as i32) + (rot * rot_scale)).rem_euclid(isize)) as usize
  }
  
@@ -322,9 +280,9 @@ index 9e6dc0b..d553680 100644
 +pub(in crate::plonk) struct SpilledKey {
 +    /// Where these, and the quotient's own scratch files, live.
 +    pub(in crate::plonk) dir: std::path::PathBuf,
-+    l0: SpilledPoly,
-+    l_last: SpilledPoly,
-+    l_active_row: SpilledPoly,
++    pub(in crate::plonk) l0: SpilledPoly,
++    pub(in crate::plonk) l_last: SpilledPoly,
++    pub(in crate::plonk) l_active_row: SpilledPoly,
 +    pub(in crate::plonk) fixed_values: Vec<SpilledPoly>,
 +    pub(in crate::plonk) fixed_polys: Vec<SpilledPoly>,
 +    pub(in crate::plonk) fixed_cosets: Vec<SpilledPoly>,
@@ -333,34 +291,10 @@ index 9e6dc0b..d553680 100644
 +    pub(in crate::plonk) permutation_cosets: Vec<SpilledPoly>,
 +}
 +
-+impl SpilledKey {
-+    /// Start with the three Lagrange selectors; the columns are pushed one at a time,
-+    /// so a key can be read from a file without ever being resident.
-+    pub(in crate::plonk) fn new<F: PrimeField>(
-+        dir: &std::path::Path,
-+        l0: &Polynomial<F, ExtendedLagrangeCoeff>,
-+        l_last: &Polynomial<F, ExtendedLagrangeCoeff>,
-+        l_active_row: &Polynomial<F, ExtendedLagrangeCoeff>,
-+    ) -> std::io::Result<Self> {
-+        Ok(Self {
-+            dir: dir.to_path_buf(),
-+            l0: SpilledPoly::create(dir, l0)?,
-+            l_last: SpilledPoly::create(dir, l_last)?,
-+            l_active_row: SpilledPoly::create(dir, l_active_row)?,
-+            fixed_values: vec![],
-+            fixed_polys: vec![],
-+            fixed_cosets: vec![],
-+            permutations: vec![],
-+            permutation_polys: vec![],
-+            permutation_cosets: vec![],
-+        })
-+    }
-+}
-+
  /// Value used in [`Calculation`]
  #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
  enum ValueSource {
-@@ -312,6 +370,730 @@ impl<C: CurveAffine> Evaluator<C> {
+@@ -312,6 +346,730 @@ impl<C: CurveAffine> Evaluator<C> {
          ev
      }
  
@@ -1091,7 +1025,7 @@ index 9e6dc0b..d553680 100644
      /// Evaluate h poly
      #[allow(clippy::too_many_arguments)]
      pub(in crate::plonk) fn evaluate_h(
-@@ -328,6 +1110,7 @@ impl<C: CurveAffine> Evaluator<C> {
+@@ -328,6 +1086,7 @@ impl<C: CurveAffine> Evaluator<C> {
          shuffles: &[Vec<shuffle::prover::Committed<C>>],
          permutations: &[permutation::prover::Committed<C>],
      ) -> Polynomial<C::ScalarExt, ExtendedLagrangeCoeff> {
@@ -1099,7 +1033,7 @@ index 9e6dc0b..d553680 100644
          let domain = &pk.vk.domain;
          let size = domain.extended_len();
          let rot_scale = 1 << (domain.extended_k() - domain.k());
-@@ -362,6 +1145,13 @@ impl<C: CurveAffine> Evaluator<C> {
+@@ -362,6 +1121,13 @@ impl<C: CurveAffine> Evaluator<C> {
  
          let mut values = domain.empty_extended();
  
@@ -1113,7 +1047,7 @@ index 9e6dc0b..d553680 100644
          // Core expression evaluations
          let num_threads = multicore::current_num_threads();
          for ((((advice, instance), lookups), shuffles), permutation) in advice
-@@ -631,6 +1421,76 @@ impl<C: CurveAffine> Evaluator<C> {
+@@ -631,6 +1397,76 @@ impl<C: CurveAffine> Evaluator<C> {
      }
  }
  
@@ -1883,7 +1817,7 @@ index a78d043..e920e05 100644
  
  /// KZG commitment scheme
 diff --git a/halo2_backend/src/poly/kzg/commitment.rs b/halo2_backend/src/poly/kzg/commitment.rs
-index 89286cf..263ca21 100644
+index 89286cf..cf13183 100644
 --- a/halo2_backend/src/poly/kzg/commitment.rs
 +++ b/halo2_backend/src/poly/kzg/commitment.rs
 @@ -16,6 +16,20 @@ use std::io;
@@ -2022,16 +1956,15 @@ index 89286cf..263ca21 100644
  impl<E: Engine> Params<E::G1Affine> for ParamsKZG<E>
  where
      E::G1Affine: SerdeCurveAffine<ScalarExt = <E as Engine>::Fr, CurveExt = <E as Engine>::G1>,
-@@ -390,6 +487,16 @@ where
+@@ -390,6 +487,15 @@ where
          poly: &Polynomial<E::Fr, LagrangeCoeff>,
          _: Blind<E::Fr>,
      ) -> E::G1 {
 +        // Stream the Lagrange-basis SRS from disk when enabled.
 +        if let Some(s) = &self.streaming {
-+            let scalars: Vec<E::Fr> = poly.iter().copied().collect();
 +            return halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(
 +                &s.g_lagrange_path,
-+                &scalars,
++                poly,
 +                s.block,
 +            )
 +            .expect("streaming commit_lagrange");
@@ -2039,14 +1972,13 @@ index 89286cf..263ca21 100644
          let mut scalars = Vec::with_capacity(poly.len());
          scalars.extend(poly.iter());
          let bases = &self.g_lagrange;
-@@ -449,6 +556,12 @@ where
+@@ -449,6 +555,11 @@ where
          poly: &Polynomial<E::Fr, Coeff>,
          _: Blind<E::Fr>,
      ) -> E::G1 {
 +        // Stream the coefficient-basis SRS from disk when enabled.
 +        if let Some(s) = &self.streaming {
-+            let scalars: Vec<E::Fr> = poly.iter().copied().collect();
-+            return halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(&s.g_path, &scalars, s.block)
++            return halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(&s.g_path, poly, s.block)
 +                .expect("streaming commit");
 +        }
          let mut scalars = Vec::with_capacity(poly.len());
@@ -2455,10 +2387,10 @@ index 56b5f3e..e4dcdc9 100644
          PolynomialPointer { poly: self.poly }
 diff --git a/halo2_backend/src/poly/spilled.rs b/halo2_backend/src/poly/spilled.rs
 new file mode 100644
-index 0000000..bb1f279
+index 0000000..9b542ba
 --- /dev/null
 +++ b/halo2_backend/src/poly/spilled.rs
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,308 @@
 +//! snark-stream: polynomials kept in scratch files, and columns that may live either
 +//! there or in RAM.
 +
@@ -2469,6 +2401,7 @@ index 0000000..bb1f279
 +
 +use super::{Coeff, Polynomial};
 +use crate::arithmetic::{eval_polynomial, parallelize};
++use crate::helpers::{SerdeFormat, SerdePrimeField};
 +
 +/// The values of a polynomial, in any basis, in a scratch file as canonical
 +/// `PrimeField::to_repr` records. Field-generic, so it works at the generic prover
@@ -2497,6 +2430,37 @@ index 0000000..bb1f279
 +        let poly = Self::zeroed::<F>(dir, vals.len())?;
 +        poly.write_at(0, vals)?;
 +        Ok(poly)
++    }
++
++    /// Read a polynomial as [`Polynomial::read`] does, a chunk at a time.
++    pub(crate) fn read<R: std::io::Read, F: SerdePrimeField>(
++        reader: &mut R,
++        format: SerdeFormat,
++        dir: &std::path::Path,
++    ) -> std::io::Result<Self> {
++        let mut size = [0u8; 4];
++        reader.read_exact(&mut size)?;
++        let poly = Self::zeroed::<F>(dir, u32::from_be_bytes(size) as usize)?;
++        for start in (0..poly.size).step_by(Self::CHUNK) {
++            let chunk = (start..poly.size.min(start + Self::CHUNK))
++                .map(|_| F::read(reader, format))
++                .collect::<std::io::Result<Vec<_>>>()?;
++            poly.write_at(start, &chunk)?;
++        }
++        Ok(poly)
++    }
++
++    /// Read polynomials as [`crate::helpers::read_polynomial_vec`] does.
++    pub(crate) fn read_vec<R: std::io::Read, F: SerdePrimeField>(
++        reader: &mut R,
++        format: SerdeFormat,
++        dir: &std::path::Path,
++    ) -> std::io::Result<Vec<Self>> {
++        let mut len = [0u8; 4];
++        reader.read_exact(&mut len)?;
++        (0..u32::from_be_bytes(len))
++            .map(|_| Self::read::<R, F>(reader, format, dir))
++            .collect()
 +    }
 +
 +    pub(crate) fn write_at<F: PrimeField>(&self, start: usize, vals: &[F]) -> std::io::Result<()> {
@@ -2700,6 +2664,32 @@ index 0000000..bb1f279
 +    }
 +
 +    #[test]
++    fn reads_what_polynomials_write() {
++        let polys: Vec<_> = [0, 1, SpilledPoly::CHUNK + 1]
++            .map(|n| Polynomial::<Fr, Coeff> {
++                values: (0..n).map(|_| Fr::random(OsRng)).collect(),
++                _marker: PhantomData,
++            })
++            .into();
++        for format in [SerdeFormat::Processed, SerdeFormat::RawBytes] {
++            let mut bytes = vec![];
++            crate::helpers::write_polynomial_slice(&polys, &mut bytes, format).unwrap();
++            let read = |bytes: &mut &[u8]| {
++                SpilledPoly::read_vec::<_, Fr>(bytes, format, &std::env::temp_dir())
++            };
++            let mut rest = &bytes[..];
++            let files = read(&mut rest).unwrap();
++            assert!(rest.is_empty());
++            assert_eq!(files.len(), polys.len());
++            for (file, poly) in files.iter().zip(&polys) {
++                let column = Column::<Fr, Coeff>::Spilled(file);
++                assert_eq!(column.load().unwrap().values, poly.values);
++            }
++            assert!(read(&mut &bytes[..bytes.len() - 1]).is_err());
++        }
++    }
++
++    #[test]
 +    fn truncated_scratch_file_is_an_error() {
 +        let file = SpilledPoly::create(&std::env::temp_dir(), &[Fr::ONE; 100]).unwrap();
 +        file.f.set_len(64).unwrap();
@@ -2709,6 +2699,345 @@ index 0000000..bb1f279
 +        assert!(column.add_scaled_to(&mut [Fr::ZERO; 100], Fr::ONE).is_err());
 +    }
 +}
+diff --git a/halo2_frontend/src/circuit.rs b/halo2_frontend/src/circuit.rs
+index cef7707..1f3ee39 100644
+--- a/halo2_frontend/src/circuit.rs
++++ b/halo2_frontend/src/circuit.rs
+@@ -8,8 +8,7 @@ use crate::plonk::{
+     SecondPhase, ThirdPhase,
+ };
+ use halo2_middleware::circuit::{Any, CompiledCircuit, Preprocessing};
+-use halo2_middleware::ff::{BatchInvert, Field};
+-use std::collections::BTreeSet;
++use halo2_middleware::ff::Field;
+ use std::collections::HashMap;
+ use std::fmt::Debug;
+ use std::ops::RangeTo;
+@@ -22,7 +21,9 @@ use std::{fmt, marker::PhantomData};
+ use crate::plonk::Assigned;
+ use crate::plonk::{Challenge, Column, Error, Selector, TableColumn};
+ 
++mod assigned_column;
+ mod value;
++pub(crate) use assigned_column::AssignedColumn;
+ pub use value::Value;
+ 
+ pub use floor_planner::single_pass::SimpleFloorPlanner;
+@@ -64,7 +65,7 @@ pub fn compile_circuit<F: Field, ConcreteCircuit: Circuit<F>>(
+ 
+     let mut assembly = plonk::keygen::Assembly {
+         k,
+-        fixed: vec![vec![F::ZERO.into(); n]; cs.num_fixed_columns],
++        fixed: vec![AssignedColumn::new(n); cs.num_fixed_columns],
+         permutation: permutation::Assembly::new(n, &cs.permutation),
+         selectors: vec![vec![false; n]; cs.num_selectors],
+         usable_rows: 0..n - (cs.blinding_factors() + 1),
+@@ -79,7 +80,11 @@ pub fn compile_circuit<F: Field, ConcreteCircuit: Circuit<F>>(
+         cs.constants.clone(),
+     )?;
+ 
+-    let mut fixed = batch_invert_assigned(assembly.fixed);
++    let mut fixed: Vec<_> = assembly
++        .fixed
++        .into_iter()
++        .map(AssignedColumn::evaluate)
++        .collect();
+     let (cs, selector_polys) = if compress_selectors {
+         cs.compress_selectors(assembly.selectors)
+     } else {
+@@ -115,7 +120,8 @@ struct WitnessCollection<'a, F: Field> {
+     k: u32,
+     current_phase: sealed::Phase,
+     advice_column_phase: &'a Vec<sealed::Phase>,
+-    advice: Vec<Vec<Assigned<F>>>,
++    /// Columns of other phases than the current one are empty.
++    advice: Vec<AssignedColumn<F>>,
+     challenges: &'a HashMap<usize, F>,
+     instances: &'a [Vec<F>],
+     usable_rows: RangeTo<usize>,
+@@ -208,13 +214,10 @@ impl<'a, F: Field> Assignment<F> for WitnessCollection<'a, F> {
+             }
+         };
+ 
+-        *self
+-            .advice
++        self.advice
+             .get_mut(column.index())
+-            .and_then(|v| v.get_mut(row))
+-            .ok_or(Error::BoundsFailure)? = value;
+-
+-        Ok(())
++            .and_then(|v| v.set(row, value))
++            .ok_or(Error::BoundsFailure)
+     }
+ 
+     fn assign_fixed<V, VR, A, AR>(
+@@ -330,7 +333,12 @@ impl<'a, F: Field, ConcreteCircuit: Circuit<F>> WitnessCalculator<'a, F, Concret
+             k: self.k,
+             current_phase,
+             advice_column_phase: &self.cs.advice_column_phase,
+-            advice: vec![vec![Assigned::Zero; self.n]; self.cs.num_advice_columns],
++            advice: self
++                .cs
++                .advice_column_phase
++                .iter()
++                .map(|phase| AssignedColumn::new(if current_phase == *phase { self.n } else { 0 }))
++                .collect(),
+             instances: self.instances,
+             challenges,
+             // The prover will not be allowed to assign values to advice
+@@ -349,81 +357,16 @@ impl<'a, F: Field, ConcreteCircuit: Circuit<F>> WitnessCalculator<'a, F, Concret
+         )
+         .expect("todo");
+ 
+-        let column_indices = self
+-            .cs
+-            .advice_column_phase
+-            .iter()
+-            .enumerate()
+-            .filter_map(|(column_index, phase)| {
+-                if current_phase == *phase {
+-                    Some(column_index)
+-                } else {
+-                    None
+-                }
+-            })
+-            .collect::<BTreeSet<_>>();
+-
+         self.next_phase += 1;
+-        let advice_values = batch_invert_assigned(witness.advice);
+-        Ok(advice_values
++        Ok(witness
++            .advice
+             .into_iter()
+-            .enumerate()
+-            .map(|(column_index, advice)| {
+-                if column_indices.contains(&column_index) {
+-                    Some(advice)
+-                } else {
+-                    None
+-                }
+-            })
++            .zip(self.cs.advice_column_phase.iter())
++            .map(|(advice, phase)| (current_phase == *phase).then(|| advice.evaluate()))
+             .collect())
+     }
+ }
+ 
+-// Turn vectors of `Assigned<F>` into vectors of `F` by evaluation the divisions in `Assigned<F>`
+-// using batched inversions.
+-fn batch_invert_assigned<F: Field>(assigned: Vec<Vec<Assigned<F>>>) -> Vec<Vec<F>> {
+-    let mut assigned_denominators: Vec<_> = assigned
+-        .iter()
+-        .map(|f| {
+-            f.iter()
+-                .map(|value| value.denominator())
+-                .collect::<Vec<_>>()
+-        })
+-        .collect();
+-
+-    assigned_denominators
+-        .iter_mut()
+-        .flat_map(|f| {
+-            f.iter_mut()
+-                // If the denominator is trivial, we can skip it, reducing the
+-                // size of the batch inversion.
+-                .filter_map(|d| d.as_mut())
+-        })
+-        .batch_invert();
+-
+-    assigned
+-        .iter()
+-        .zip(assigned_denominators)
+-        .map(|(poly, inv_denoms)| {
+-            poly_invert(poly, inv_denoms.into_iter().map(|d| d.unwrap_or(F::ONE)))
+-        })
+-        .collect()
+-}
+-
+-// Turn a slice of `Assigned<F>` into a vector of F by multiplying each numerator with the elements
+-// from `inv_denoms`, assuming that `inv_denoms` are the inverted denominators of the
+-// `Assigned<F>`.
+-fn poly_invert<F: Field>(
+-    poly: &[Assigned<F>],
+-    inv_denoms: impl ExactSizeIterator<Item = F>,
+-) -> Vec<F> {
+-    assert_eq!(inv_denoms.len(), poly.len());
+-    poly.iter()
+-        .zip(inv_denoms)
+-        .map(|(a, inv_den)| a.numerator() * inv_den)
+-        .collect()
+-}
+-
+ /// A chip implements a set of instructions that can be used by gadgets.
+ ///
+ /// The chip stores state that is required at circuit synthesis time in
+diff --git a/halo2_frontend/src/circuit/assigned_column.rs b/halo2_frontend/src/circuit/assigned_column.rs
+new file mode 100644
+index 0000000..4f82138
+--- /dev/null
++++ b/halo2_frontend/src/circuit/assigned_column.rs
+@@ -0,0 +1,112 @@
++use halo2_middleware::ff::{BatchInvert, Field};
++
++use crate::plonk::Assigned;
++
++/// A column of [`Assigned`] cells, all zero to begin with.
++///
++/// A cell is one field element until a [`Assigned::Rational`] is assigned to its column,
++/// and two from then on, where an `Assigned` is always more than two. Most columns never
++/// see a fraction, and the witness is a large part of what a prover holds.
++#[derive(Clone, Debug)]
++pub(crate) struct AssignedColumn<F> {
++    numerators: Vec<F>,
++    /// Empty while every denominator is one.
++    denominators: Vec<F>,
++}
++
++impl<F: Field> AssignedColumn<F> {
++    /// Denominators inverted at once, which bounds the scratch space that takes.
++    const BATCH: usize = 1 << 12;
++
++    pub(crate) fn new(rows: usize) -> Self {
++        Self {
++            numerators: vec![F::ZERO; rows],
++            denominators: vec![],
++        }
++    }
++
++    /// Assign `value` to the cell at `row`, or return `None` if there is no such row.
++    pub(crate) fn set(&mut self, row: usize, value: Assigned<F>) -> Option<()> {
++        *self.numerators.get_mut(row)? = value.numerator();
++        match value.denominator() {
++            Some(denominator) => {
++                if self.denominators.is_empty() {
++                    self.denominators = vec![F::ONE; self.numerators.len()];
++                }
++                self.denominators[row] = denominator;
++            }
++            // The cell may have held a fraction before.
++            None => {
++                if let Some(denominator) = self.denominators.get_mut(row) {
++                    *denominator = F::ONE;
++                }
++            }
++        }
++        Some(())
++    }
++
++    /// The value of every cell, with the divisions done by batched inversion. As for
++    /// [`Assigned`], a zero denominator makes the cell zero.
++    pub(crate) fn evaluate(mut self) -> Vec<F> {
++        for (numerators, denominators) in self
++            .numerators
++            .chunks_mut(Self::BATCH)
++            .zip(self.denominators.chunks_mut(Self::BATCH))
++        {
++            denominators
++                .iter_mut()
++                // Skipping trivial denominators reduces the size of the inversion.
++                .filter(|d| **d != F::ONE)
++                .batch_invert();
++            for (numerator, inverse) in numerators.iter_mut().zip(denominators) {
++                *numerator *= *inverse;
++            }
++        }
++        self.numerators
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use halo2curves::pasta::Fp;
++
++    #[test]
++    fn matches_evaluating_each_cell() {
++        let rows = 2 * AssignedColumn::<Fp>::BATCH + 3;
++        let value = |i: usize| {
++            let (a, b) = (Fp::from(i as u64 + 2), Fp::from(3 * i as u64 + 5));
++            match i % 5 {
++                0 => Assigned::Zero,
++                1 => Assigned::Trivial(a),
++                2 => Assigned::Rational(a, b),
++                3 => Assigned::Rational(a, Fp::ZERO),
++                _ => Assigned::Rational(a, Fp::ONE),
++            }
++        };
++        let mut column = AssignedColumn::new(rows);
++        let mut cells = vec![Assigned::Zero; rows];
++        // The second pass overwrites cells with every other kind of value.
++        for shift in [0, 1, 3] {
++            for row in (0..rows).filter(|row| shift == 0 || row % 7 < 4) {
++                cells[row] = value(row + shift);
++                column.set(row, cells[row]).unwrap();
++            }
++        }
++        assert!(column.set(rows, Assigned::Zero).is_none());
++
++        let expected: Vec<_> = cells.iter().map(|cell| cell.evaluate()).collect();
++        assert_eq!(column.evaluate(), expected);
++    }
++
++    #[test]
++    fn columns_without_fractions_hold_no_denominators() {
++        let mut column = AssignedColumn::new(4);
++        column.set(1, Assigned::Trivial(Fp::from(7))).unwrap();
++        assert!(column.denominators.is_empty());
++        assert_eq!(
++            column.evaluate(),
++            [Fp::ZERO, Fp::from(7), Fp::ZERO, Fp::ZERO]
++        );
++    }
++}
+diff --git a/halo2_frontend/src/plonk/keygen.rs b/halo2_frontend/src/plonk/keygen.rs
+index e7afe30..9b55a4e 100644
+--- a/halo2_frontend/src/plonk/keygen.rs
++++ b/halo2_frontend/src/plonk/keygen.rs
+@@ -3,7 +3,7 @@ use std::ops::Range;
+ use halo2_middleware::circuit::Any;
+ use halo2_middleware::ff::Field;
+ 
+-use crate::circuit::Value;
++use crate::circuit::{AssignedColumn, Value};
+ use crate::plonk::{
+     permutation, Advice, AssignError, Assigned, Assignment, Challenge, Column, Error, Fixed,
+     Instance, Selector,
+@@ -13,7 +13,7 @@ use crate::plonk::{
+ #[derive(Debug)]
+ pub(crate) struct Assembly<F: Field> {
+     pub(crate) k: u32,
+-    pub(crate) fixed: Vec<Vec<Assigned<F>>>,
++    pub(crate) fixed: Vec<AssignedColumn<F>>,
+     pub(crate) permutation: permutation::Assembly,
+     pub(crate) selectors: Vec<Vec<bool>>,
+     // A range of available rows for assignment and copies.
+@@ -101,13 +101,10 @@ impl<F: Field> Assignment<F> for Assembly<F> {
+             }
+         };
+ 
+-        *self
+-            .fixed
++        self.fixed
+             .get_mut(column.index())
+-            .and_then(|v| v.get_mut(row))
+-            .ok_or(Error::BoundsFailure)? = value;
+-
+-        Ok(())
++            .and_then(|v| v.set(row, value))
++            .ok_or(Error::BoundsFailure)
+     }
+ 
+     fn copy(
+@@ -150,7 +147,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
+             }
+         };
+         for row in self.usable_rows.clone().skip(from_row) {
+-            col[row] = filler;
++            col.set(row, filler).ok_or(Error::BoundsFailure)?;
+         }
+ 
+         Ok(())
 diff --git a/halo2_proofs/src/plonk.rs b/halo2_proofs/src/plonk.rs
 index dee402f..9ee7e5a 100644
 --- a/halo2_proofs/src/plonk.rs

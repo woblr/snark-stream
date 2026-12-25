@@ -3,7 +3,7 @@ use std::ops::Range;
 use halo2_middleware::circuit::Any;
 use halo2_middleware::ff::Field;
 
-use crate::circuit::Value;
+use crate::circuit::{AssignedColumn, Value};
 use crate::plonk::{
     permutation, Advice, AssignError, Assigned, Assignment, Challenge, Column, Error, Fixed,
     Instance, Selector,
@@ -13,7 +13,7 @@ use crate::plonk::{
 #[derive(Debug)]
 pub(crate) struct Assembly<F: Field> {
     pub(crate) k: u32,
-    pub(crate) fixed: Vec<Vec<Assigned<F>>>,
+    pub(crate) fixed: Vec<AssignedColumn<F>>,
     pub(crate) permutation: permutation::Assembly,
     pub(crate) selectors: Vec<Vec<bool>>,
     // A range of available rows for assignment and copies.
@@ -101,13 +101,10 @@ impl<F: Field> Assignment<F> for Assembly<F> {
             }
         };
 
-        *self
-            .fixed
+        self.fixed
             .get_mut(column.index())
-            .and_then(|v| v.get_mut(row))
-            .ok_or(Error::BoundsFailure)? = value;
-
-        Ok(())
+            .and_then(|v| v.set(row, value))
+            .ok_or(Error::BoundsFailure)
     }
 
     fn copy(
@@ -150,7 +147,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
             }
         };
         for row in self.usable_rows.clone().skip(from_row) {
-            col[row] = filler;
+            col.set(row, filler).ok_or(Error::BoundsFailure)?;
         }
 
         Ok(())

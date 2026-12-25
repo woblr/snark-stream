@@ -489,10 +489,9 @@ where
     ) -> E::G1 {
         // Stream the Lagrange-basis SRS from disk when enabled.
         if let Some(s) = &self.streaming {
-            let scalars: Vec<E::Fr> = poly.iter().copied().collect();
             return halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(
                 &s.g_lagrange_path,
-                &scalars,
+                poly,
                 s.block,
             )
             .expect("streaming commit_lagrange");
@@ -558,8 +557,7 @@ where
     ) -> E::G1 {
         // Stream the coefficient-basis SRS from disk when enabled.
         if let Some(s) = &self.streaming {
-            let scalars: Vec<E::Fr> = poly.iter().copied().collect();
-            return halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(&s.g_path, &scalars, s.block)
+            return halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(&s.g_path, poly, s.block)
                 .expect("streaming commit");
         }
         let mut scalars = Vec::with_capacity(poly.len());
