@@ -17,12 +17,12 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-use halo2curves::group::ff::PrimeField;
+use halo2curves::group::ff::{Field, PrimeField};
 use halo2curves::group::prime::PrimeCurveAffine;
 use halo2curves::group::Group;
 use halo2curves::msm::msm_best;
 use halo2curves::serde::SerdeObject;
-use halo2curves::CurveAffine;
+use halo2curves::{Coordinates, CurveAffine};
 use rayon::prelude::*;
 
 /// Window width: the classic `c ~ ln(n)` Pippenger choice, floored for tiny
@@ -68,16 +68,188 @@ fn signed_digits(repr: &[u8], c: usize, out: &mut [i32]) {
     debug_assert_eq!(carry, 0, "windows do not cover the scalar");
 }
 
+/// Points per affine-addition batch. Every thread holds scratch for one batch, so
+/// this trades memory for sharing the inversion more widely.
+const BATCH: usize = 1 << 9;
+
+/// An affine point by its coordinates, with `(0, 0)`, which is on none of the
+/// prime-order curves used here, for the identity. `CurveAffine` can only be built from
+/// coordinates with a curve check, too slow to repeat for every addition.
+#[derive(Clone, Copy)]
+struct Point<F> {
+    x: F,
+    y: F,
+}
+
+impl<F: Field> Point<F> {
+    const IDENTITY: Self = Self {
+        x: F::ZERO,
+        y: F::ZERO,
+    };
+
+    fn new<C: CurveAffine<Base = F>>(point: &C) -> Self {
+        Option::from(point.coordinates()).map_or(Self::IDENTITY, |c: Coordinates<C>| Self {
+            x: *c.x(),
+            y: *c.y(),
+        })
+    }
+
+    // `==`, not `is_zero_vartime`: for halo2curves' fields the latter is a constant-time
+    // comparison, slow enough to undo most of what affine additions save.
+    fn is_identity(&self) -> bool {
+        self.x == F::ZERO && self.y == F::ZERO
+    }
+
+    fn to_affine<C: CurveAffine<Base = F>>(self) -> C {
+        if self.is_identity() {
+            return C::identity();
+        }
+        Option::from(C::from_xy(self.x, self.y)).expect("a sum of curve points is on the curve")
+    }
+}
+
+/// Invert every nonzero element of `values` with one inversion (Montgomery's trick).
+fn batch_invert<F: Field>(values: &mut [F], products: &mut Vec<F>) {
+    let mut acc = F::ONE;
+    products.clear();
+    for v in values.iter() {
+        products.push(acc);
+        if *v != F::ZERO {
+            acc *= v;
+        }
+    }
+    acc = Option::from(acc.invert()).expect("a product of nonzero elements");
+    for (v, product) in values.iter_mut().zip(products.iter()).rev() {
+        if *v != F::ZERO {
+            let inv = acc * product;
+            acc *= *v;
+            *v = inv;
+        }
+    }
+}
+
+/// One window's share of a block: `(bucket, point)` entries and scratch space.
+struct WindowBatch<C: CurveAffine> {
+    order: Vec<u64>,
+    entries: Vec<(u32, Point<C::Base>)>,
+    pairs: Vec<[Point<C::Base>; 2]>,
+    denoms: Vec<C::Base>,
+    products: Vec<C::Base>,
+    sums: Vec<Point<C::Base>>,
+}
+
+impl<C: CurveAffine> WindowBatch<C> {
+    fn new() -> Self {
+        Self {
+            order: vec![],
+            entries: vec![],
+            pairs: vec![],
+            denoms: vec![],
+            products: vec![],
+            sums: vec![],
+        }
+    }
+
+    /// `sums[i] = a + b` for every `[a, b]` in `pairs`.
+    ///
+    /// An affine addition needs a field inversion, but a batch shares one, leaving about
+    /// 6 multiplications per addition against 11 for adding an affine point to a
+    /// projective one.
+    fn add_pairs(&mut self) {
+        // The slope's denominator. Zero means there is no slope: an operand is the
+        // identity, or the two cancel.
+        self.denoms.clear();
+        self.denoms.extend(self.pairs.iter().map(|[a, b]| {
+            if a.is_identity() || b.is_identity() {
+                C::Base::ZERO
+            } else if a.x == b.x {
+                // Doubling if a = b; y + (-y) = 0 if a = -b.
+                a.y + b.y
+            } else {
+                b.x - a.x
+            }
+        }));
+        batch_invert(&mut self.denoms, &mut self.products);
+        self.sums.clear();
+        let pairs = self.pairs.iter().zip(&self.denoms);
+        self.sums.extend(pairs.map(|(&[a, b], inv)| {
+            if a.is_identity() {
+                return b;
+            }
+            if b.is_identity() {
+                return a;
+            }
+            if *inv == C::Base::ZERO {
+                return Point::IDENTITY;
+            }
+            let slope = if a.x == b.x {
+                let xx = a.x.square();
+                (xx.double() + xx + C::a()) * inv
+            } else {
+                (b.y - a.y) * inv
+            };
+            let x = slope.square() - a.x - b.x;
+            Point {
+                x,
+                y: slope * (a.x - x) - a.y,
+            }
+        }));
+    }
+
+    /// Add every entry to its bucket. Entries sharing a bucket are first summed
+    /// pairwise, as a tree, so each pass is one large batch and a block whose
+    /// scalars all land in one bucket takes `log` passes rather than `n`.
+    fn add_into(&mut self, buckets: &mut [Point<C::Base>]) {
+        loop {
+            // Entries are grouped by bucket: pair up neighbours, keep odd ones out.
+            self.pairs.clear();
+            let mut i = 0;
+            while i + 1 < self.entries.len() {
+                if self.entries[i].0 == self.entries[i + 1].0 {
+                    self.pairs.push([self.entries[i].1, self.entries[i + 1].1]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            if self.pairs.is_empty() {
+                break;
+            }
+            self.add_pairs();
+            let (mut read, mut write) = (0, 0);
+            let mut sums = self.sums.iter();
+            while read < self.entries.len() {
+                let mut entry = self.entries[read];
+                if self.entries.get(read + 1).is_some_and(|e| e.0 == entry.0) {
+                    entry.1 = *sums.next().expect("one sum per pair");
+                    read += 1;
+                }
+                self.entries[write] = entry;
+                read += 1;
+                write += 1;
+            }
+            self.entries.truncate(write);
+        }
+        let entries = self.entries.iter();
+        self.pairs
+            .extend(entries.map(|&(b, p)| [buckets[b as usize], p]));
+        self.add_pairs();
+        for (&(b, _), sum) in self.entries.iter().zip(&self.sums) {
+            buckets[b as usize] = *sum;
+        }
+    }
+}
+
 /// Every window's Pippenger buckets, the only state an MSM keeps between blocks.
 ///
 /// Digits are signed: negating a curve point is free, so a base with digit `-d`
 /// is subtracted from bucket `d` and only `2^(c-1)` buckets per window are needed
-/// instead of `2^c - 1`. That halves the resident set and the final reduction.
+/// instead of `2^c - 1`. Buckets are affine, which is both smaller and, added in
+/// batches, faster than projective.
 struct Buckets<C: CurveAffine> {
     c: usize,
     windows: usize,
     /// `points[w * 2^(c-1) + d - 1]` is window `w`'s bucket for `|digit| = d`.
-    points: Vec<C::Curve>,
+    points: Vec<Point<C::Base>>,
 }
 
 impl<C: CurveAffine> Buckets<C> {
@@ -88,13 +260,12 @@ impl<C: CurveAffine> Buckets<C> {
         Self {
             c,
             windows,
-            points: vec![C::Curve::identity(); windows << (c - 1)],
+            points: vec![Point::IDENTITY; windows << (c - 1)],
         }
     }
 
     /// Route a block of bases into all windows. Window `w` owns a disjoint slice
-    /// of the bucket array, so the parallel fill needs no locks, and each bucket
-    /// is still filled in input order.
+    /// of the bucket array, so the parallel fill needs no locks.
     fn absorb(&mut self, bases: &[C], scalars: &[C::Scalar]) {
         let (c, windows) = (self.c, self.windows);
         let mut digits = vec![0i32; scalars.len() * windows];
@@ -103,18 +274,37 @@ impl<C: CurveAffine> Buckets<C> {
             .zip(scalars)
             .for_each(|(out, s)| signed_digits(s.to_repr().as_ref(), c, out));
 
+        // Every window reads every base: take the coordinates out once.
+        let bases: Vec<_> = bases.par_iter().map(Point::new).collect();
+
         self.points
             .par_chunks_mut(1 << (c - 1))
             .enumerate()
-            .for_each(|(w, buckets)| {
-                for (p, digits) in bases.iter().zip(digits.chunks_exact(windows)) {
-                    let d = digits[w];
-                    let slot = d.unsigned_abs() as usize;
-                    match d.signum() {
-                        1 => buckets[slot - 1] += *p,
-                        -1 => buckets[slot - 1] -= *p,
-                        _ => {}
+            .for_each_init(WindowBatch::<C>::new, |batch, (w, buckets)| {
+                // Bounds the per-thread scratch when the caller's block is large.
+                for (bases, digits) in bases.chunks(BATCH).zip(digits.chunks(BATCH * windows)) {
+                    // Sort (bucket, index) keys rather than the points themselves.
+                    batch.order.clear();
+                    for (i, digits) in digits.chunks_exact(windows).enumerate() {
+                        if digits[w] != 0 {
+                            let bucket = u64::from(digits[w].unsigned_abs() - 1);
+                            batch.order.push(bucket << 32 | i as u64);
+                        }
                     }
+                    if batch.order.is_empty() {
+                        continue;
+                    }
+                    batch.order.sort_unstable();
+                    batch.entries.clear();
+                    batch.entries.extend(batch.order.iter().map(|&key| {
+                        let i = key as u32 as usize;
+                        let mut p = bases[i];
+                        if digits[i * windows + w] < 0 {
+                            p.y = -p.y;
+                        }
+                        ((key >> 32) as u32, p)
+                    }));
+                    batch.add_into(buckets);
                 }
             });
     }
@@ -129,7 +319,7 @@ impl<C: CurveAffine> Buckets<C> {
                 let mut running = C::Curve::identity();
                 let mut sum = C::Curve::identity();
                 for b in buckets.iter().rev() {
-                    running += b;
+                    running += b.to_affine::<C>();
                     sum += running;
                 }
                 sum

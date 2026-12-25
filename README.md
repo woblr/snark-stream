@@ -127,11 +127,12 @@ as soon as they are committed. On the same circuit, on GitHub's 4-core runners:
 
 | k | all in RAM | SRS on disk | everything on disk | proof |
 |---|-----------:|------------:|-------------------:|-------|
-| 2^20 | 2746 MB | 2641 MB | **149 MB** | identical, all verify |
-| 2^21 | 5460 MB | 5230 MB | **240 MB** | identical, all verify |
+| 2^20 | 2746 MB, 31 s | 2647 MB, 30 s | **153 MB**, 33 s | identical, all verify |
+| 2^21 | 5459 MB, 66 s | 5230 MB, 65 s | **242 MB**, 69 s | identical, all verify |
+| 2^22 | 10914 MB, 81 s | 10400 MB, 78 s | **455 MB**, 95 s | identical, all verify |
 
-That is about 1/20 of the RAM for the whole prover, for about 1.6× the time, most of it
-spent re-reading the SRS. The peak is now the witness while the circuit assigns it: this
+That is about 1/20 of the RAM for the whole prover, for 4 to 17% more time in these single
+runs. The peak is now the witness while the circuit assigns it: this
 circuit's three advice columns, plus the layouter's bookkeeping. The later phases hold at
 most 3.5 columns here (a lookup or shuffle also loads the ones its expressions query). A
 column is still `O(2^k)`, so the prover is far smaller but not bounded. Details and reproduction in
