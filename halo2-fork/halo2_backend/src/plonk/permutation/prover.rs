@@ -5,17 +5,15 @@ use group::{
 use halo2_middleware::{ff::PrimeField, zal::impls::PlonkEngine};
 use halo2_middleware::{permutation::ArgumentMid, zal::traits::MsmAccel};
 use rand_core::RngCore;
-use std::{
-    borrow::Cow,
-    iter::{self, ExactSizeIterator},
-};
+use std::iter::{self, ExactSizeIterator};
 
 use crate::{
-    arithmetic::{eval_polynomial, parallelize, CurveAffine},
+    arithmetic::{parallelize, CurveAffine},
     plonk::{self, ChallengeBeta, ChallengeGamma, ChallengeX, Error},
     poly::{
         commitment::{Blind, Params},
-        Coeff, LagrangeCoeff, Polynomial, ProverQuery,
+        spilled::{Column, StoredPoly},
+        Coeff, LagrangeCoeff, ProverQuery,
     },
     transcript::{EncodedChallenge, TranscriptWrite},
 };
@@ -30,7 +28,7 @@ use halo2_middleware::poly::Rotation;
 ///
 /// It stores a single `Z_P` in [permutation argument specification](https://zcash.github.io/halo2/design/proving-system/permutation.html#argument-specification).  
 pub(crate) struct CommittedSet<C: CurveAffine> {
-    pub(crate) permutation_product_poly: Polynomial<C::Scalar, Coeff>,
+    pub(crate) permutation_product_poly: StoredPoly<C::Scalar, Coeff>,
 }
 
 /// Set of permutation product polynomials, which have been **committed**.
@@ -66,8 +64,8 @@ pub(in crate::plonk) fn permutation_commit<
     arg: &ArgumentMid,
     params: &P,
     pk: &plonk::ProvingKey<C>,
-    advice: &[Polynomial<C::Scalar, LagrangeCoeff>],
-    instance: &[Polynomial<C::Scalar, LagrangeCoeff>],
+    advice: &[Column<C::Scalar, LagrangeCoeff>],
+    instance: &[Column<C::Scalar, LagrangeCoeff>],
     beta: ChallengeBeta<C>,
     gamma: ChallengeGamma<C>,
     mut rng: R,
@@ -86,9 +84,9 @@ pub(in crate::plonk) fn permutation_commit<
     let fixed = pk.fixed_values();
     // The values of one of the permuted columns, read back if it is on disk.
     let values_of = |column: ColumnMid| match column.column_type {
-        Any::Advice => Ok(Cow::Borrowed(&advice[column.index])),
+        Any::Advice => advice[column.index].load(),
         Any::Fixed => fixed[column.index].load(),
-        Any::Instance => Ok(Cow::Borrowed(&instance[column.index])),
+        Any::Instance => instance[column.index].load(),
     };
 
     // Each column gets its own delta power.
@@ -162,13 +160,15 @@ pub(in crate::plonk) fn permutation_commit<
 
         // Compute the evaluations of the permutation product polynomial
         // over our domain, starting with z[0] = 1
-        let mut z = vec![last_z];
+        let mut z = Vec::with_capacity(params.n() as usize);
+        z.push(last_z);
         for row in 1..(params.n() as usize) {
             let mut tmp = z[row - 1];
 
             tmp *= &modified_values[row - 1];
             z.push(tmp);
         }
+        drop(modified_values);
         let mut z = domain.lagrange_from_vec(z);
         // Set blinding factors
         for z in &mut z[params.n() as usize - blinding_factors..] {
@@ -188,7 +188,7 @@ pub(in crate::plonk) fn permutation_commit<
         transcript.write_point(permutation_product_commitment)?;
 
         sets.push(CommittedSet {
-            permutation_product_poly,
+            permutation_product_poly: pk.store(permutation_product_poly)?,
         });
     }
 
@@ -209,12 +209,10 @@ impl<C: CurveAffine> Committed<C> {
             let mut sets = self.sets.iter();
 
             while let Some(set) = sets.next() {
-                let permutation_product_eval = eval_polynomial(&set.permutation_product_poly, *x);
+                let poly = set.permutation_product_poly.column();
+                let permutation_product_eval = poly.eval(*x)?;
 
-                let permutation_product_next_eval = eval_polynomial(
-                    &set.permutation_product_poly,
-                    domain.rotate_omega(*x, Rotation::next()),
-                );
+                let permutation_product_next_eval = poly.eval(domain.rotate_omega(*x, Rotation::next()))?;
 
                 // Hash permutation product evals
                 for eval in iter::empty()
@@ -228,10 +226,7 @@ impl<C: CurveAffine> Committed<C> {
                 // so we can constrain the last value of its running product to equal the
                 // first value of the next set's running product, chaining them together.
                 if sets.len() > 0 {
-                    let permutation_product_last_eval = eval_polynomial(
-                        &set.permutation_product_poly,
-                        domain.rotate_omega(*x, Rotation(-((blinding_factors + 1) as i32))),
-                    );
+                    let permutation_product_last_eval = poly.eval(domain.rotate_omega(*x, Rotation(-((blinding_factors + 1) as i32))))?;
 
                     transcript.write_scalar(permutation_product_last_eval)?;
                 }
@@ -261,11 +256,11 @@ impl<C: CurveAffine> Evaluated<C> {
                     // Open permutation product commitments at x and \omega x
                     .chain(Some(ProverQuery {
                         point: *x,
-                        poly: (&set.permutation_product_poly).into(),
+                        poly: set.permutation_product_poly.column(),
                     }))
                     .chain(Some(ProverQuery {
                         point: x_next,
-                        poly: (&set.permutation_product_poly).into(),
+                        poly: set.permutation_product_poly.column(),
                     }))
             }))
             // Open it at \omega^{last} x for all but the last set. This rotation is only
@@ -280,7 +275,7 @@ impl<C: CurveAffine> Evaluated<C> {
                     .flat_map(move |set| {
                         Some(ProverQuery {
                             point: x_last,
-                            poly: (&set.permutation_product_poly).into(),
+                            poly: set.permutation_product_poly.column(),
                         })
                     }),
             )

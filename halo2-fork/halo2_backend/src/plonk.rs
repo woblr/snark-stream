@@ -15,7 +15,7 @@ use crate::helpers::{
 };
 use crate::plonk::circuit::{ExpressionBack, PinnedConstraintSystem};
 use crate::poly::{
-    spilled::{Column, SpilledPoly},
+    spilled::{Column, SpilledPoly, StoredPoly},
     Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, PinnedEvaluationDomain,
     Polynomial,
 };
@@ -284,8 +284,8 @@ pub struct ProvingKey<C: CurveAffine> {
 
 impl<C: CurveAffine> ProvingKey<C> {
     /// Move every polynomial of the key to scratch files in `dir`. The prover then
-    /// reads them from there as it needs them, a column or less at a time; the proof is
-    /// unchanged. A key already on disk is left as it is. Such a key cannot be
+    /// reads them from there as it needs them, a column or less at a time, and keeps its
+    /// own polynomials in `dir` too; the proof is unchanged. A key already on disk is left as it is. Such a key cannot be
     /// serialized.
     pub fn spill(&mut self, dir: &std::path::Path) -> io::Result<()> {
         if self.spilled.is_some() {
@@ -353,40 +353,50 @@ impl<C: CurveAffine> ProvingKey<C> {
         )
     }
 
-    /// The fixed columns for evaluating `expressions`, indexed as usual. From a key on
-    /// disk only the columns the expressions query are read, and the others are empty.
-    fn fixed_values_for(
+    /// Keep one of the prover's own polynomials for later: where the key is.
+    fn store<B: Clone + Send + Sync>(
         &self,
-        expressions: &[ExpressionBack<C::Scalar>],
-    ) -> io::Result<Cow<'_, [Polynomial<C::Scalar, LagrangeCoeff>]>> {
-        let Some(spilled) = self.spilled.as_deref() else {
-            return Ok(Cow::Borrowed(&self.fixed_values));
-        };
-        let queried = std::cell::RefCell::new(vec![false; spilled.fixed_values.len()]);
-        for expression in expressions {
-            expression.evaluate(
-                &|_| (),
-                &|var| match var {
-                    VarBack::Query(q) if q.column.column_type == Any::Fixed => {
-                        queried.borrow_mut()[q.column.index] = true
-                    }
-                    _ => (),
-                },
-                &|_| (),
-                &|_, _| (),
-                &|_, _| (),
-            );
-        }
-        self.fixed_values()
-            .iter()
-            .zip(queried.into_inner())
-            .map(|(column, queried)| match queried {
-                true => Ok(column.load()?.into_owned()),
-                false => Ok(Polynomial::new_lagrange_from_vec(vec![])),
-            })
-            .collect::<io::Result<Vec<_>>>()
-            .map(Cow::Owned)
+        poly: Polynomial<C::Scalar, B>,
+    ) -> io::Result<StoredPoly<C::Scalar, B>> {
+        Ok(match &self.spilled {
+            Some(spilled) => StoredPoly::Spilled(SpilledPoly::create(&spilled.dir, &poly)?),
+            None => StoredPoly::Resident(poly),
+        })
     }
+}
+
+/// The `kind` columns for evaluating `expressions`, indexed as usual. Of those on disk
+/// only the ones the expressions query are read, and the others are empty.
+fn load_queried<'a, F: PrimeField>(
+    columns: &[Column<'a, F, LagrangeCoeff>],
+    kind: Any,
+    expressions: &[ExpressionBack<F>],
+) -> io::Result<Vec<Cow<'a, Polynomial<F, LagrangeCoeff>>>> {
+    let queried = std::cell::RefCell::new(vec![false; columns.len()]);
+    for expression in expressions {
+        expression.evaluate(
+            &|_| (),
+            &|var| match var {
+                VarBack::Query(q) if q.column.column_type == kind => {
+                    queried.borrow_mut()[q.column.index] = true
+                }
+                _ => (),
+            },
+            &|_| (),
+            &|_, _| (),
+            &|_, _| (),
+        );
+    }
+    columns
+        .iter()
+        .zip(queried.into_inner())
+        .map(|(column, queried)| match (column, queried) {
+            (Column::Spilled(_), false) => {
+                Ok(Cow::Owned(Polynomial::new_lagrange_from_vec(vec![])))
+            }
+            _ => column.load(),
+        })
+        .collect()
 }
 
 impl<C: CurveAffine> ProvingKey<C>
