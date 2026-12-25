@@ -97,26 +97,16 @@ pub(crate) fn compute_inner_product<F: Field>(a: &[F], b: &[F]) -> F {
 }
 
 /// Divides polynomial `a` in `X` by `X - b` with
-/// no remainder.
-pub(crate) fn kate_division<'a, F: Field, I: IntoIterator<Item = &'a F>>(a: I, mut b: F) -> Vec<F>
-where
-    I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
-{
-    b = -b;
-    let a = a.into_iter();
-
-    let mut q = vec![F::ZERO; a.len() - 1];
-
-    let mut tmp = F::ZERO;
-    for (q, r) in q.iter_mut().rev().zip(a.rev()) {
-        let mut lead_coeff = *r;
-        lead_coeff.sub_assign(&tmp);
-        *q = lead_coeff;
-        tmp = lead_coeff;
-        tmp.mul_assign(&b);
+/// no remainder, reusing `a` for the quotient.
+pub(crate) fn kate_division<F: Field>(mut a: Vec<F>, b: F) -> Vec<F> {
+    let mut carry = F::ZERO;
+    for coeff in a[1..].iter_mut().rev() {
+        *coeff += carry;
+        carry = *coeff * b;
     }
-
-    q
+    // Coefficient `i` of the quotient is now at `i + 1`.
+    a.remove(0);
+    a
 }
 
 /// This utility function will parallelize an operation that is to be
@@ -276,5 +266,24 @@ fn test_lagrange_interpolate() {
         for (point, eval) in points.iter().zip(evals) {
             assert_eq!(eval_polynomial(&poly, *point), *eval);
         }
+    }
+}
+
+#[test]
+fn test_kate_division() {
+    use halo2curves::pasta::Fp;
+    use rand_core::OsRng;
+
+    for n in [1, 2, 9] {
+        let quotient: Vec<_> = (0..n - 1).map(|_| Fp::random(OsRng)).collect();
+        let b = Fp::random(OsRng);
+        // quotient * (X - b), plus a remainder that is to be ignored
+        let mut a = vec![Fp::ZERO; n];
+        a[0] = Fp::random(OsRng);
+        for (i, q) in quotient.iter().enumerate() {
+            a[i + 1] += q;
+            a[i] -= *q * b;
+        }
+        assert_eq!(kate_division(a, b), quotient);
     }
 }

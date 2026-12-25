@@ -4,9 +4,9 @@
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
-use group::ff::PrimeField;
+use group::ff::{PrimeField, WithSmallOrderMulGroup};
 
-use super::{Coeff, Polynomial};
+use super::{Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial};
 use crate::arithmetic::{eval_polynomial, parallelize};
 use crate::helpers::{SerdeFormat, SerdePrimeField};
 
@@ -132,7 +132,134 @@ impl SpilledPoly {
     }
 }
 
-/// A column of the proving key, wherever it lives.
+/// Values over the extended domain in scratch files, one for each of the cosets of the
+/// `2^k` domain it is made of ([`EvaluationDomain::extended_parts`]). They can be made and
+/// used a part at a time, so nothing larger than a column has to be in RAM.
+#[derive(Debug)]
+pub(crate) struct SpilledCoset {
+    dir: std::path::PathBuf,
+    parts: Vec<SpilledPoly>,
+}
+
+impl SpilledCoset {
+    pub(crate) fn zeroed<F: WithSmallOrderMulGroup<3>>(
+        dir: &std::path::Path,
+        domain: &EvaluationDomain<F>,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            parts: (0..domain.extended_parts())
+                .map(|_| SpilledPoly::zeroed::<F>(dir, 1 << domain.k()))
+                .collect::<std::io::Result<_>>()?,
+        })
+    }
+
+    /// The values of [`EvaluationDomain::coeff_to_extended`].
+    pub(crate) fn create<F: WithSmallOrderMulGroup<3>>(
+        dir: &std::path::Path,
+        domain: &EvaluationDomain<F>,
+        poly: &Polynomial<F, Coeff>,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            parts: (0..domain.extended_parts())
+                .map(|part| {
+                    SpilledPoly::create(dir, &domain.coeff_to_extended_part(poly.clone(), part))
+                })
+                .collect::<std::io::Result<_>>()?,
+        })
+    }
+
+    fn size(&self) -> usize {
+        self.parts.len() * self.parts[0].size
+    }
+
+    /// Write consecutive extended values from index `start`.
+    pub(crate) fn write_at<F: PrimeField>(&self, start: usize, vals: &[F]) -> std::io::Result<()> {
+        let step = self.parts.len();
+        for offset in 0..step.min(vals.len()) {
+            let index = start + offset;
+            let vals: Vec<F> = vals[offset..].iter().step_by(step).copied().collect();
+            self.parts[index % step].write_at(index / step, &vals)?;
+        }
+        Ok(())
+    }
+
+    /// As [`SpilledPoly::window`], in extended indices.
+    pub(crate) fn window<F: PrimeField>(
+        &self,
+        start: usize,
+        halo: usize,
+        wl: usize,
+    ) -> std::io::Result<Vec<F>> {
+        let (step, size) = (self.parts.len(), self.size());
+        let first = (start as i64 - halo as i64).rem_euclid(size as i64) as usize;
+        let mut out = vec![F::ZERO; wl];
+        for offset in 0..step.min(wl) {
+            let index = (first + offset) % size;
+            let count = (wl - offset).div_ceil(step);
+            let vals = self.parts[index % step].window::<F>(index / step, 0, count)?;
+            for (out, val) in out[offset..].iter_mut().step_by(step).zip(vals) {
+                *out = val;
+            }
+        }
+        Ok(out)
+    }
+
+    /// All of it, in RAM.
+    pub(crate) fn load<F: PrimeField>(
+        &self,
+    ) -> std::io::Result<Polynomial<F, ExtendedLagrangeCoeff>> {
+        Ok(Polynomial {
+            values: self.window(0, 0, self.size())?,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Divide the polynomial with these values by `X^n - 1` and hand the coefficients of
+    /// the quotient to `f` in pieces of `n`, holding one piece in RAM at a time. Returns
+    /// the pieces on disk.
+    pub(crate) fn into_quotient_pieces<F: WithSmallOrderMulGroup<3>>(
+        self,
+        domain: &EvaluationDomain<F>,
+        mut f: impl FnMut(&Polynomial<F, Coeff>),
+    ) -> std::io::Result<Vec<SpilledPoly>> {
+        for (part, file) in self.parts.iter().enumerate() {
+            let values = Column::<F, Coeff>::Spilled(file).load()?.into_owned().values;
+            file.write_at(0, &domain.extended_part_to_quotient_residue(values, part))?;
+        }
+        domain
+            .quotient_piece_weights()
+            .into_iter()
+            .map(|weights| {
+                let mut piece = domain.empty_coeff();
+                for (file, weight) in self.parts.iter().zip(weights) {
+                    Column::Spilled(file).add_scaled_to(&mut piece, weight)?;
+                }
+                f(&piece);
+                SpilledPoly::create(&self.dir, &piece)
+            })
+            .collect()
+    }
+}
+
+/// A column owned by the prover, wherever it lives.
+#[derive(Debug)]
+pub(crate) enum StoredPoly<F, B> {
+    Resident(Polynomial<F, B>),
+    Spilled(SpilledPoly),
+}
+
+impl<F, B> StoredPoly<F, B> {
+    pub(crate) fn column(&self) -> Column<'_, F, B> {
+        match self {
+            Self::Resident(poly) => Column::Resident(poly),
+            Self::Spilled(poly) => Column::Spilled(poly),
+        }
+    }
+}
+
+/// A column of the proving key or of the prover, wherever it lives.
 #[derive(Debug)]
 pub(crate) enum Column<'a, F, B> {
     Resident(&'a Polynomial<F, B>),
@@ -267,6 +394,55 @@ mod tests {
             assert_eq!(a, b);
             assert_eq!(a[0], start[0] + x * poly[0]);
             assert_eq!(a[n..], start[n..]);
+        }
+    }
+
+    #[test]
+    fn spilled_coset_matches_extended_domain() {
+        // Quotient degrees 1, 3 and 5: one, four and eight parts.
+        for j in [2, 4, 6] {
+            let dir = std::env::temp_dir();
+            let domain = EvaluationDomain::<Fr>::new(j, 6);
+            let poly = domain.coeff_from_vec((0..1 << 6).map(|_| Fr::random(OsRng)).collect());
+            let whole = domain.coeff_to_extended(poly.clone());
+            let coset = SpilledCoset::create(&dir, &domain, &poly).unwrap();
+            assert_eq!(coset.load::<Fr>().unwrap().values, whole.values);
+
+            // Windows that wrap at either end, or are narrower than a row of parts, and
+            // the same windows after writing the values a tile at a time.
+            let size = domain.extended_len();
+            let copy = SpilledCoset::zeroed(&dir, &domain).unwrap();
+            for (n, tile) in whole.chunks(11).enumerate() {
+                copy.write_at(n * 11, tile).unwrap();
+            }
+            for (start, halo, wl) in [(0, 0, 1), (0, 9, 30), (5, 2, 3), (size - 4, 3, 21)] {
+                let expected: Vec<_> = (0..wl)
+                    .map(|i| whole[(size + start - halo + i) % size])
+                    .collect();
+                assert_eq!(coset.window::<Fr>(start, halo, wl).unwrap(), expected);
+                assert_eq!(copy.window::<Fr>(start, halo, wl).unwrap(), expected);
+            }
+
+            // The same quotient as dividing in RAM. These values are not a multiple of
+            // X^n - 1, so nothing about them is special.
+            let values = (0..size).map(|_| Fr::random(OsRng)).collect();
+            let values = Polynomial::<Fr, ExtendedLagrangeCoeff> {
+                values,
+                _marker: PhantomData,
+            };
+            let coset = SpilledCoset::zeroed(&dir, &domain).unwrap();
+            coset.write_at(0, &values).unwrap();
+            let h = domain.extended_to_coeff(domain.divide_by_vanishing_poly(values));
+            let mut seen = vec![];
+            let files = coset
+                .into_quotient_pieces(&domain, |piece| seen.extend_from_slice(piece))
+                .unwrap();
+            assert_eq!(files.len(), j as usize - 1);
+            assert_eq!(seen, h[..files.len() << 6]);
+            for (file, piece) in files.iter().zip(h.chunks(1 << 6)) {
+                let column = Column::<Fr, Coeff>::Spilled(file);
+                assert_eq!(column.load().unwrap().values, piece);
+            }
         }
     }
 

@@ -575,9 +575,9 @@ impl<
                     tile,
                     &dir,
                 )
-                .expect("evaluate_h_ooc_disk")
+                .map(vanishing::prover::Quotient::Spilled)?
         } else {
-            self.pk.ev.evaluate_h(
+            vanishing::prover::Quotient::Resident(self.pk.ev.evaluate_h(
                 self.pk,
                 &advice_slices,
                 &instance_slices,
@@ -589,7 +589,7 @@ impl<
                 &lookups_committed,
                 &shuffles_committed,
                 &permutations_committed,
-            )
+            ))
         };
 
         // snark-stream: recompute the quotient out-of-core (tiled, windowed
@@ -614,12 +614,12 @@ impl<
                 tile,
             );
             assert_eq!(
-                h_poly.values, h_ooc.values,
+                h_poly.load()?.values, h_ooc.values,
                 "SS_CHECK_OOC_H: evaluate_h_ooc != evaluate_h"
             );
             eprintln!(
                 "SS_CHECK_OOC_H: out-of-core quotient == in-core, {} extended values, tile={tile}",
-                h_poly.values.len()
+                self.pk.vk.domain.extended_len()
             );
         }
 
@@ -651,14 +651,15 @@ impl<
                     tile,
                     std::path::Path::new(&dir),
                 )
+                .and_then(|h| h.load())
                 .expect("evaluate_h_ooc_disk");
             assert_eq!(
-                h_poly.values, h_disk.values,
+                h_poly.load()?.values, h_disk.values,
                 "SS_CHECK_OOC_DISK: evaluate_h_ooc_disk != evaluate_h"
             );
             eprintln!(
                 "SS_CHECK_OOC_DISK: disk-backed quotient == in-core, {} extended values, tile={tile}",
-                h_poly.values.len()
+                self.pk.vk.domain.extended_len()
             );
         }
 
@@ -961,10 +962,7 @@ impl<
     fn gen_constructed_vanishing(
         &mut self,
         vanishing: vanishing::prover::Committed<Scheme::Curve>,
-        h_poly: Polynomial<
-            <<Scheme as CommitmentScheme>::Curve as CurveAffine>::ScalarExt,
-            crate::poly::ExtendedLagrangeCoeff,
-        >,
+        h_poly: vanishing::prover::Quotient<Scheme::Scalar>,
     ) -> Result<vanishing::prover::Constructed<Scheme::Curve>, Error>
     where
         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,

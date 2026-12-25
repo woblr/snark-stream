@@ -394,6 +394,78 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         });
     }
 
+    /// How many cosets of the `2^k` domain the extended domain splits into. The value at
+    /// extended index `i` is the value at index `i / parts` of part `i % parts`.
+    pub(crate) fn extended_parts(&self) -> usize {
+        1 << (self.extended_k - self.k)
+    }
+
+    /// The values of `a` over one part of the extended domain, that is, every
+    /// `extended_parts()`-th value of [`Self::coeff_to_extended`] from `part` on, by an
+    /// FFT no larger than `a`.
+    pub(crate) fn coeff_to_extended_part(
+        &self,
+        mut a: Polynomial<F, Coeff>,
+        part: usize,
+    ) -> Vec<F> {
+        assert_eq!(a.values.len(), 1 << self.k);
+
+        let shift = self.g_coset * self.extended_omega.pow_vartime([part as u64]);
+        Self::distribute_powers(&mut a.values, shift);
+        best_fft(&mut a.values, self.omega, self.k);
+        a.values
+    }
+
+    /// From the values of a polynomial `h(X) (X^n - 1)` over one part of the extended
+    /// domain to the coefficients of the polynomial of degree below `n` that `h` agrees
+    /// with on that part. [`Self::quotient_piece_weights`] recovers `h` from all of them.
+    pub(crate) fn extended_part_to_quotient_residue(&self, mut a: Vec<F>, part: usize) -> Vec<F> {
+        assert_eq!(a.len(), 1 << self.k);
+
+        Self::ifft(
+            &mut a,
+            self.omega_inv,
+            self.k,
+            // X^n - 1 is constant over a part.
+            self.ifft_divisor * self.t_evaluations[part],
+        );
+        let unshift = self.g_coset_inv * self.extended_omega_inv.pow_vartime([part as u64]);
+        Self::distribute_powers(&mut a, unshift);
+        a
+    }
+
+    /// `w[m][j]` such that piece `m` of the quotient `h(X) = sum_m X^(nm) h_m(X)` is
+    /// `sum_j w[m][j] r_j(X)`, `r_j` being part `j`'s residue.
+    ///
+    /// On part `j`, `X^n` is the constant `c_j = zeta^n (extended_omega^n)^j`, so
+    /// `r_j = sum_m c_j^m h_m`: up to the powers of `zeta^n`, a DFT across the parts.
+    pub(crate) fn quotient_piece_weights(&self) -> Vec<Vec<F>> {
+        let parts = self.extended_parts();
+        let root_inv = self.extended_omega_inv.pow_vartime([self.n]);
+        let zeta_n_inv = self.g_coset_inv.pow_vartime([self.n]);
+        // 1 / parts = 2^k / 2^extended_k
+        let parts_inv = self.extended_ifft_divisor * F::from(self.n);
+        (0..self.get_quotient_poly_degree() as u64)
+            .map(|m| {
+                let scale = parts_inv * zeta_n_inv.pow_vartime([m]);
+                (0..parts as u64)
+                    .map(|j| scale * root_inv.pow_vartime([j * m]))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// `a[i] *= base^i`
+    fn distribute_powers(a: &mut [F], base: F) {
+        parallelize(a, |a, start| {
+            let mut power = base.pow_vartime([start as u64]);
+            for a in a {
+                *a *= &power;
+                power *= &base;
+            }
+        });
+    }
+
     fn ifft(a: &mut [F], omega_inv: F, log_n: u32, divisor: F) {
         best_fft(a, omega_inv, log_n);
         parallelize(a, |a, _| {
@@ -597,5 +669,49 @@ fn test_l_i() {
     for i in 0..8 {
         assert_eq!(eval_polynomial(&l[i][..], x), evaluations[7 + i]);
         assert_eq!(eval_polynomial(&l[(8 - i) % 8][..], x), evaluations[7 - i]);
+    }
+}
+
+#[test]
+fn extended_parts_match_the_whole_domain() {
+    use halo2curves::bn256::Fr;
+    use rand_core::OsRng;
+
+    // Quotient degrees that do and do not fill the extended domain, and no extension.
+    for j in [2, 3, 4, 5, 6] {
+        let domain = EvaluationDomain::<Fr>::new(j, 5);
+        let n = 1 << domain.k();
+        let parts = domain.extended_parts();
+        let a = domain.coeff_from_vec((0..n).map(|_| Fr::random(OsRng)).collect());
+        let whole = domain.coeff_to_extended(a.clone());
+        for part in 0..parts {
+            let expected: Vec<_> = whole.iter().skip(part).step_by(parts).copied().collect();
+            assert_eq!(domain.coeff_to_extended_part(a.clone(), part), expected);
+        }
+
+        // Any quotient of the right degree, through its product with X^n - 1.
+        let pieces: Vec<Vec<Fr>> = (0..domain.get_quotient_poly_degree())
+            .map(|_| (0..n).map(|_| Fr::random(OsRng)).collect())
+            .collect();
+        let omega = domain.get_extended_omega();
+        let product: Vec<Fr> = (0..domain.extended_len())
+            .map(|i| {
+                let x = Fr::ZETA * omega.pow_vartime([i as u64]);
+                let h = pieces.concat().iter().rev().fold(Fr::ZERO, |acc, c| acc * x + c);
+                h * (x.pow_vartime([n as u64]) - Fr::ONE)
+            })
+            .collect();
+        let residues: Vec<_> = (0..parts)
+            .map(|part| {
+                let values = product.iter().skip(part).step_by(parts).copied().collect();
+                domain.extended_part_to_quotient_residue(values, part)
+            })
+            .collect();
+        for (weights, piece) in domain.quotient_piece_weights().iter().zip(&pieces) {
+            for i in 0..n {
+                let value: Fr = weights.iter().zip(&residues).map(|(w, r)| *w * r[i]).sum();
+                assert_eq!(value, piece[i]);
+            }
+        }
     }
 }

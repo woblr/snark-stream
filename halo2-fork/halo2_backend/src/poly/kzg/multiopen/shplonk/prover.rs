@@ -27,7 +27,7 @@ use std::ops::MulAssign;
 fn div_by_vanishing<F: Field>(poly: Vec<F>, roots: &[F]) -> Vec<F> {
     roots
         .iter()
-        .fold(poly, |poly, point| kate_division(&poly, *point))
+        .fold(poly, |poly, point| kate_division(poly, *point))
 }
 
 /// `acc += scale * poly`
