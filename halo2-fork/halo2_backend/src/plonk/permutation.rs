@@ -3,7 +3,10 @@
 use crate::helpers::{SerdeCurveAffine, SerdeFormat, SerdePrimeField};
 use crate::{
     arithmetic::CurveAffine,
-    helpers::{polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice},
+    helpers::{
+        for_each_polynomial, polynomial_slice_byte_length, read_polynomial_vec,
+        write_polynomial_slice,
+    },
     poly::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial},
 };
 pub use halo2_middleware::permutation::ArgumentMid;
@@ -79,6 +82,22 @@ where
             permutations,
             polys,
             cosets,
+        })
+    }
+
+    /// [`Self::read`], but handing each coset to `spill` instead of keeping it.
+    pub(super) fn read_spilled<R: io::Read>(
+        reader: &mut R,
+        format: SerdeFormat,
+        spill: impl FnMut(Polynomial<C::Scalar, ExtendedLagrangeCoeff>) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let permutations = read_polynomial_vec(reader, format)?;
+        let polys = read_polynomial_vec(reader, format)?;
+        for_each_polynomial(reader, format, spill)?;
+        Ok(ProvingKey {
+            permutations,
+            polys,
+            cosets: vec![],
         })
     }
 

@@ -61,6 +61,7 @@ BIN=./target/release/ooc-demo
 $BIN gen 20 /var/tmp            # trusted setup + keygen; SRS + pk to disk
 $BIN prove stock  /var/tmp      # prove with the SRS loaded into RAM (stock halo2)
 $BIN prove stream /var/tmp      # prove with the SRS streamed from disk
+$BIN prove disk   /var/tmp      # as stream, with the key's extended cosets on disk too
 
 # Quotient: prove a circuit; the prover recomputes the quotient out-of-core
 # (tiled, windowed) and asserts it byte-identical to in-core, then verifies.
@@ -138,8 +139,24 @@ because the proving key, not the SRS, is the binding wall.
 **Honest conclusion:** out-of-core MSM alone does *not* make halo2 bounded-RAM —
 it removes the SRS wall (a real, bit-identical, protocol-preserving win on a
 deployed prover), and the next walls are the proving key and the extended-domain
-FFT/quotient. Those are the subject of the rest of this document: the streaming
-`coeff_to_extended` and the tiled quotient evaluator below.
+FFT/quotient. The next section takes on the first of those.
+
+## The proving key
+
+The key's extended cosets (`l0/l_last/l_active_row`, the fixed columns, the
+permutation columns) are its bulk, and only the quotient reads them.
+`ProvingKey::spill_cosets(dir)` moves them to scratch files;
+`ProvingKey::read_spilled` (`pk_read_spilled` in `halo2_proofs`) loads a key file
+without them ever being resident. The prover then uses `evaluate_h_ooc_disk` on its
+own, with tiles evaluated in parallel. Such a key cannot be serialized, and the
+in-core evaluators refuse it.
+
+Peak RSS and proving time on GitHub's 4-core runners (*Memory budget* workflow), all
+proofs identical and verified:
+
+| k | stock | stream | disk |
+|---|------:|-------:|-----:|
+| 2^20 | 2747 MB, 26 s | 2643 MB, 36 s | **1141 MB**, 37 s |
 
 ## Upstream zcash/halo2 (IPA)
 

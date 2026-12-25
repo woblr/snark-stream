@@ -108,8 +108,22 @@ make plain: on a deployed Halo2 prover the SRS is *not* the binding wall — the
 proving key (1.7 GB at k=20, 6.8 GB at k=22 — fixed columns in extended-coset
 form, the Lagrange selector polynomials, permutation cosets) and the
 extended-domain quotient are. Out-of-core MSM removes the SRS wall, bit-identically
-and without touching the proof; making Halo2 itself bounded-RAM needs those other
-buffers out of core too. Details and reproduction in
+and without touching the proof; the other buffers have to leave RAM too.
+
+### The proving key, out of core
+
+Most of the key is its extended cosets, and only the quotient reads them, a window
+at a time once it is tiled (next section). `ProvingKey::read_spilled` sends them
+straight from the key file to scratch files, never holding more than one column. On
+the same circuit, on GitHub's 4-core runners:
+
+| k | all in RAM | SRS on disk | SRS + key cosets on disk | proof |
+|---|-----------:|------------:|-------------------------:|-------|
+| 2^20 | 2747 MB | 2643 MB | **1141 MB** | identical, all verify |
+
+That is under half the RAM for the whole prover. What is left is mostly `O(2^k)`: the witness,
+the key's base-domain columns, and the quotient polynomial itself, so the prover is
+smaller but not yet bounded. Details and reproduction in
 [`halo2-stream/integration`](halo2-stream/integration).
 
 ## The quotient's buffers, out of core
@@ -162,11 +176,9 @@ enforced cgroup, swap off, spilling to NVMe — a wide custom-gate circuit at
 | disk     | 1536 MB | **939 MB** | ✓ (fp `23dd…fe87`) |
 
 Same quotient, identical to the last byte; the in-core path is killed at the budget
-the disk path completes in. (Inside Halo2's *full* prover the saving doesn't move
-the process peak — the quotient is not the binding phase there, and the allocator
-keeps earlier phases' high-water mark — exactly as streaming the SRS saved its 5 %.
-The bounded-RAM win is the quotient *computation itself*, which is what a from-scratch
-out-of-core prover is built around.)
+the disk path completes in. (Inside Halo2's *full* prover, this alone doesn't move
+the process peak while the proving key is resident; with the key's cosets on disk as
+well, it does — see the table above.)
 
 ## On upstream zcash/halo2
 

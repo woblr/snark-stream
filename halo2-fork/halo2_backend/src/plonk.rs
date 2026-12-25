@@ -10,7 +10,7 @@ use group::ff::{Field, FromUniformBytes, PrimeField};
 
 use crate::arithmetic::CurveAffine;
 use crate::helpers::{
-    polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
+    polynomial_slice_byte_length, for_each_polynomial, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
     SerdeFormat, SerdePrimeField,
 };
 use crate::plonk::circuit::PinnedConstraintSystem;
@@ -275,6 +275,34 @@ pub struct ProvingKey<C: CurveAffine> {
     fixed_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
     permutation: permutation::ProvingKey<C>,
     ev: Evaluator<C>,
+    /// Set when the extended cosets above have been moved to disk and are empty.
+    spilled: Option<std::sync::Arc<evaluation::SpilledCosets>>,
+}
+
+impl<C: CurveAffine> ProvingKey<C> {
+    /// Move the extended cosets, the bulk of the key, to scratch files in `dir`. The
+    /// prover then evaluates the quotient from disk; the proof is unchanged. A key
+    /// already on disk is left as it is. Such a key cannot be serialized.
+    pub fn spill_cosets(&mut self, dir: &std::path::Path) -> io::Result<()> {
+        if self.spilled.is_some() {
+            return Ok(());
+        }
+        let mut spilled =
+            evaluation::SpilledCosets::new(dir, &self.l0, &self.l_last, &self.l_active_row)?;
+        for coset in &self.fixed_cosets {
+            spilled.push_fixed(coset)?;
+        }
+        for coset in &self.permutation.cosets {
+            spilled.push_permutation(coset)?;
+        }
+        for coset in [&mut self.l0, &mut self.l_last, &mut self.l_active_row] {
+            coset.values = vec![];
+        }
+        self.fixed_cosets = vec![];
+        self.permutation.cosets = vec![];
+        self.spilled = Some(std::sync::Arc::new(spilled));
+        Ok(())
+    }
 }
 
 impl<C: CurveAffine> ProvingKey<C>
@@ -317,6 +345,12 @@ where
     /// WITHOUT performing the expensive Montgomery reduction.
     /// Does so by first writing the verifying key and then serializing the rest of the data (in the form of field polynomials)
     pub fn write<W: io::Write>(&self, writer: &mut W, format: SerdeFormat) -> io::Result<()> {
+        if self.spilled.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "a proving key whose cosets are on disk cannot be serialized",
+            ));
+        }
         self.vk.write(writer, format)?;
         self.l0.write(writer, format)?;
         self.l_last.write(writer, format)?;
@@ -363,6 +397,47 @@ where
             fixed_cosets,
             permutation,
             ev,
+            spilled: None,
+        })
+    }
+
+    /// [`Self::read`], with the extended cosets going straight to scratch files in
+    /// `dir` (see [`Self::spill_cosets`]): at most one column of them is ever in RAM.
+    pub fn read_spilled<R: io::Read>(
+        reader: &mut R,
+        format: SerdeFormat,
+        cs: ConstraintSystemBack<C::Scalar>,
+        dir: &std::path::Path,
+    ) -> io::Result<Self> {
+        let vk = VerifyingKey::<C>::read::<R>(reader, format, cs)?;
+        let mut spilled = {
+            let l0 = Polynomial::<C::Scalar, _>::read(reader, format)?;
+            let l_last = Polynomial::read(reader, format)?;
+            let l_active_row = Polynomial::read(reader, format)?;
+            evaluation::SpilledCosets::new(dir, &l0, &l_last, &l_active_row)?
+        };
+        let fixed_values = read_polynomial_vec(reader, format)?;
+        let fixed_polys = read_polynomial_vec(reader, format)?;
+        for_each_polynomial::<_, C::Scalar, _>(reader, format, |c| spilled.push_fixed(&c))?;
+        let permutation = permutation::ProvingKey::read_spilled(reader, format, |c| {
+            spilled.push_permutation(&c)
+        })?;
+        let ev = Evaluator::new(vk.cs());
+        let empty = || Polynomial {
+            values: vec![],
+            _marker: std::marker::PhantomData,
+        };
+        Ok(Self {
+            vk,
+            l0: empty(),
+            l_last: empty(),
+            l_active_row: empty(),
+            fixed_values,
+            fixed_polys,
+            fixed_cosets: vec![],
+            permutation,
+            ev,
+            spilled: Some(std::sync::Arc::new(spilled)),
         })
     }
 

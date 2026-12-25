@@ -540,16 +540,24 @@ impl<
             .iter()
             .map(|i| i.instance_polys.as_slice())
             .collect::<Vec<_>>();
-        // snark-stream aggregate-RAM measurement: with SS_OOC_REPLACE set, compute
+        // snark-stream: with the proving key's cosets on disk, or SS_OOC_REPLACE set, compute
         // h *only* via the disk-backed path (the in-core evaluate_h is skipped
         // entirely, so the prover's peak RSS reflects the out-of-core quotient). The
         // result is byte-identical, so the proof still verifies.
-        let h_poly = if std::env::var("SS_OOC_REPLACE").is_ok() {
+        let spilled = self.pk.spilled.as_deref();
+        let h_poly = if spilled.is_some() || std::env::var("SS_OOC_REPLACE").is_ok() {
             let tile: usize = std::env::var("SS_OOC_TILE")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1 << 12);
-            let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
+            let dir = spilled.map_or_else(
+                || {
+                    std::env::var("SS_OOC_DIR")
+                        .unwrap_or_else(|_| "/var/tmp".to_string())
+                        .into()
+                },
+                |s| s.dir.clone(),
+            );
             self.pk
                 .ev
                 .evaluate_h_ooc_disk(
@@ -565,7 +573,7 @@ impl<
                     &shuffles_committed,
                     &permutations_committed,
                     tile,
-                    std::path::Path::new(&dir),
+                    &dir,
                 )
                 .expect("evaluate_h_ooc_disk")
         } else {
