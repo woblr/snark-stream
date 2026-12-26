@@ -212,7 +212,16 @@ prover then does the same with its own. The evaluator reads each chunk it needs 
 there. Whatever does stay in RAM is now borrowed instead of copied, which helps the stock
 mode too. Key generation and one proof of an add/multiply chain, in one process:
 
-ZTABLE
+| rows | before | now, in RAM | now, on disk | on disk, under a limit |
+|---|---|---|---|---|
+| 2^17 | 547 MB, 18 s | 321 MB, 18 s | 138 MB, 19 s | 192 MB: 19 s |
+| 2^18 | 1093 MB, 26 s | 654 MB, 26 s | 265 MB, 28 s | 384 MB: 28 s |
+| 2^19 | 2182 MB, 49 s | 1334 MB, 48 s | 526 MB, 52 s | 640 MB: 51 s |
+
+Peak RSS and time of single runs on GitHub's Linux runners, a different one for each row;
+making the IPA parameters is not included. This goes less far than the KZG prover above, which
+needs 153 MB at 2^20: here the generators, every polynomial at its base size and the
+quotient itself stay in RAM. A limit just below the peak (512 MB at 2^19) gets it killed.
 
 The proofs are identical, also for a circuit with custom gates, copy constraints and
 lookups, which the test suite proves both ways. The fork is vendored at `halo2-zcash/`;

@@ -21,7 +21,7 @@ on:
         default: "18"
       zcash_budget:
         description: Memory limit for the zcash/halo2 proof with its cosets on disk
-        default: 1G
+        default: 384M
       record:
         description: Record the README's GIFs instead
         type: boolean
