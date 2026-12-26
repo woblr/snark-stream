@@ -11,11 +11,13 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::{Add, Deref, DerefMut, Index, IndexMut, Mul, RangeFrom, RangeFull};
 
+mod column;
 pub mod commitment;
 mod domain;
 mod evaluator;
 pub mod multiopen;
 
+pub(crate) use column::Column;
 pub use domain::*;
 pub(crate) use evaluator::*;
 

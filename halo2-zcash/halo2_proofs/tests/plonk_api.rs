@@ -8,14 +8,35 @@ use halo2_proofs::circuit::{Cell, Layouter, SimpleFloorPlanner, Value};
 use halo2_proofs::dev::MockProver;
 use halo2_proofs::pasta::{Eq, EqAffine, Fp};
 use halo2_proofs::plonk::{
-    create_proof, keygen_pk, keygen_vk, verify_proof, Advice, Assigned, BatchVerifier, Circuit,
-    Column, ConstraintSystem, Error, Fixed, SingleVerifier, TableColumn, VerificationStrategy,
+    create_proof, keygen_pk, keygen_pk_to_disk, keygen_vk, verify_proof, Advice, Assigned,
+    BatchVerifier, Circuit, Column, ConstraintSystem, Error, Fixed, SingleVerifier, TableColumn,
+    VerificationStrategy,
 };
 use halo2_proofs::poly::commitment::{Guard, MSM};
 use halo2_proofs::poly::{commitment::Params, Rotation};
 use halo2_proofs::transcript::{Blake2bRead, Blake2bWrite, Challenge255, EncodedChallenge};
-use rand_core::OsRng;
+use rand_core::{impls, OsRng, RngCore};
 use std::marker::PhantomData;
+
+/// The same "random" values every time, so that two proofs can be compared.
+struct CountingRng(u64);
+
+impl RngCore for CountingRng {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        impls::fill_bytes_via_next(self, dest)
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
 
 #[test]
 fn plonk_api() {
@@ -426,7 +447,30 @@ fn plonk_api() {
 
     // Initialize the proving key
     let vk = keygen_vk(&params, &empty_circuit).expect("keygen_vk should not fail");
-    let pk = keygen_pk(&params, vk, &empty_circuit).expect("keygen_pk should not fail");
+    let pk = keygen_pk(&params, vk.clone(), &empty_circuit).expect("keygen_pk should not fail");
+
+    // snark-stream: a key with its cosets on disk gives the same proof.
+    {
+        let dir = std::env::temp_dir();
+        let pk_on_disk = keygen_pk_to_disk(&params, vk, &empty_circuit, &dir)
+            .expect("keygen_pk_to_disk should not fail");
+        let prove = |pk| {
+            let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
+            let circuits = [circuit.clone(), circuit.clone()];
+            let instances: [&[&[Fp]]; 2] = [&[&[instance]], &[&[instance]]];
+            create_proof(
+                &params,
+                pk,
+                &circuits,
+                &instances,
+                CountingRng(0),
+                &mut transcript,
+            )
+            .expect("proof generation should not fail");
+            transcript.finalize()
+        };
+        assert_eq!(prove(&pk), prove(&pk_on_disk));
+    }
 
     let pubinputs = vec![instance];
 

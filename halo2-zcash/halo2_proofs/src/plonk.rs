@@ -10,7 +10,7 @@ use group::ff::{Field, FromUniformBytes, PrimeField};
 
 use crate::arithmetic::CurveAffine;
 use crate::poly::{
-    Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, PinnedEvaluationDomain,
+    self, Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, PinnedEvaluationDomain,
     Polynomial,
 };
 use crate::transcript::{ChallengeScalar, EncodedChallenge, Transcript};
@@ -131,19 +131,30 @@ pub struct PinnedVerificationKey<'a, C: CurveAffine> {
 #[derive(Clone, Debug)]
 pub struct ProvingKey<C: CurveAffine> {
     vk: VerifyingKey<C>,
-    l0: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
-    l_blind: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
-    l_last: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+    l0: poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>,
+    l_blind: poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>,
+    l_last: poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>,
     fixed_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
     fixed_polys: Vec<Polynomial<C::Scalar, Coeff>>,
-    fixed_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
+    fixed_cosets: Vec<poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>>,
     permutation: permutation::ProvingKey<C>,
+    /// snark-stream: where the extended cosets are kept, the prover's included, if not in
+    /// RAM.
+    scratch: Option<std::path::PathBuf>,
 }
 
 impl<C: CurveAffine> ProvingKey<C> {
     /// Get the underlying [`VerifyingKey`].
     pub fn get_vk(&self) -> &VerifyingKey<C> {
         &self.vk
+    }
+
+    /// Keep one of the prover's cosets where those of this key are.
+    fn store(
+        &self,
+        coset: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+    ) -> io::Result<poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>> {
+        poly::Column::store(coset, self.scratch.as_deref())
     }
 }
 

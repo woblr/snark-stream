@@ -1,3 +1,5 @@
+use std::{io, path::Path};
+
 use group::{
     ff::{Field, PrimeField},
     Curve,
@@ -8,6 +10,7 @@ use crate::{
     arithmetic::CurveAffine,
     plonk::{Any, Column, Error},
     poly::{
+        self,
         commitment::{Blind, Params},
         EvaluationDomain,
     },
@@ -157,7 +160,8 @@ impl Assembly {
         params: &Params<C>,
         domain: &EvaluationDomain<C::Scalar>,
         p: &Argument,
-    ) -> ProvingKey<C> {
+        scratch: Option<&Path>,
+    ) -> io::Result<ProvingKey<C>> {
         // Compute [omega^0, omega^1, ..., omega^{params.n - 1}]
         let mut omega_powers = Vec::with_capacity(params.n as usize);
         {
@@ -201,12 +205,15 @@ impl Assembly {
             permutations.push(permutation_poly.clone());
             let poly = domain.lagrange_to_coeff(permutation_poly);
             polys.push(poly.clone());
-            cosets.push(domain.coeff_to_extended(poly));
+            cosets.push(poly::Column::store(
+                domain.coeff_to_extended(poly),
+                scratch,
+            )?);
         }
-        ProvingKey {
+        Ok(ProvingKey {
             permutations,
             polys,
             cosets,
-        }
+        })
     }
 }

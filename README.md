@@ -202,17 +202,30 @@ well, it does — see the table above.)
 ## On upstream zcash/halo2
 
 Everything above is the PSE KZG/SHPLONK fork. The same idea holds on the original
-`zcash/halo2` (IPA, no trusted setup) — whose prover computes the quotient with a
-*different* engine: the chunked `poly::Ast` evaluator, not the per-row one. It
-registers every coset and evaluates the constraint AST over the extended domain in
-parallel chunks, holding all cosets resident at once. `evaluate_ooc` spills each
-registered coset to disk and reads only the chunk window each `Ast` leaf needs, so
-they need not all be resident — **byte-for-byte identical** to in-core `evaluate`
-across the whole `halo2_proofs` test suite (custom gates, copy constraints, lookups),
-checked via `SS_CHECK_OOC`. So the out-of-core quotient isn't specific to the KZG
-fork or to one evaluator design; it holds on the canonical halo2 prover too. The
-fork is vendored at `halo2-zcash/`; patch and steps in
-[`halo2-stream/integration`](halo2-stream/integration).
+`zcash/halo2` (IPA, no trusted setup), whose prover computes the quotient with a
+*different* engine: a chunked `poly::Ast` evaluator rather than a per-row one. It copied
+every extended coset into that evaluator, those of the proving key included, and held them
+all until the quotient was done.
+
+`keygen_pk_to_disk` puts the key's cosets in scratch files as it computes them, and the
+prover then does the same with its own. The evaluator reads each chunk it needs back from
+there. Whatever does stay in RAM is now borrowed instead of copied, which helps the stock
+mode too. Key generation and one proof of an add/multiply chain, in one process:
+
+| rows | before | now, in RAM | now, on disk | on disk, under a limit |
+|---|---|---|---|---|
+| 2^17 | 547 MB, 18 s | 321 MB, 18 s | 138 MB, 19 s | 192 MB: 19 s |
+| 2^18 | 1093 MB, 26 s | 654 MB, 26 s | 265 MB, 28 s | 384 MB: 28 s |
+| 2^19 | 2182 MB, 49 s | 1334 MB, 48 s | 526 MB, 52 s | 640 MB: 51 s |
+
+Peak RSS and time of single runs on GitHub's Linux runners, a different one for each row;
+making the IPA parameters is not included. This goes less far than the KZG prover above, which
+needs 153 MB at 2^20: here the generators, every polynomial at its base size and the
+quotient itself stay in RAM. A limit just below the peak (512 MB at 2^19) gets it killed.
+
+The proofs are identical, also for a circuit with custom gates, copy constraints and
+lookups, which the test suite proves both ways. The fork is vendored at `halo2-zcash/`;
+patch and steps in [`halo2-stream/integration`](halo2-stream/integration).
 
 ## Scope — what this is and isn't
 
@@ -241,8 +254,8 @@ fork is vendored at `halo2-zcash/`; patch and steps in
   separate checkout. Stock except `halo2_backend` and the `ooc-demo` crate; the
   diff is `halo2-stream/integration/halo2-params-streaming.patch`.
 - `halo2-zcash/` — a vendored upstream `zcash/halo2` fork (commit `261faac`,
-  trimmed to `halo2_proofs`) with the out-of-core quotient added to its `poly::Ast`
-  evaluator, checked bit-identical via `SS_CHECK_OOC=1 cargo test -p halo2_proofs`.
+  trimmed to `halo2_proofs`) with `keygen_pk_to_disk`, which keeps the extended cosets of
+  the key and of the prover on disk; its `poly::Ast` evaluator reads them back by the chunk.
   The diff is `halo2-stream/integration/halo2-zcash-quotient-ooc.patch`.
 
 Every out-of-core path is checked bit-for-bit against an in-core oracle

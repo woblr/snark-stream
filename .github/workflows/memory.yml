@@ -16,6 +16,12 @@ on:
       halo2_budget:
         description: Memory limit for the Halo2 proof with everything on disk
         default: 256M
+      zcash_k:
+        description: log2 of the zcash/halo2 circuit size
+        default: "18"
+      zcash_budget:
+        description: Memory limit for the zcash/halo2 proof with its cosets on disk
+        default: 384M
       record:
         description: Record the README's GIFs instead
         type: boolean
@@ -62,6 +68,31 @@ jobs:
           sudo systemd-run --scope -q -p MemoryMax="$HALO2_BUDGET" -p MemorySwapMax=0 -- \
             target/release/ooc-demo prove disk "$dir" | tee -a out.txt
           test "$(grep -c 'verify=OK' out.txt)" -eq 4
+          test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
+
+  zcash:
+    if: ${{ !inputs.record }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ZCASH_K: ${{ inputs.zcash_k }}
+      ZCASH_BUDGET: ${{ inputs.zcash_budget }}
+    defaults:
+      run:
+        working-directory: halo2-zcash
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked -p halo2_proofs --example out-of-core
+      - name: Prove with the cosets in RAM, on disk, and on disk under a limit
+        run: |
+          set -euo pipefail
+          bin=target/release/examples/out-of-core
+          dir=$(mktemp -d -p /var/tmp)
+          $bin params "$ZCASH_K" params
+          for mode in ram disk; do $bin $mode "$ZCASH_K" params "$dir"; done | tee out.txt
+          sudo systemd-run --scope -q -p MemoryMax="$ZCASH_BUDGET" -p MemorySwapMax=0 -- \
+            $bin disk "$ZCASH_K" params "$dir" | tee -a out.txt
+          test "$(grep -c 'verify=OK' out.txt)" -eq 3
           test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
 
   record:

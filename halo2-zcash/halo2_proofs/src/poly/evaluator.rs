@@ -10,7 +10,8 @@ use ff::WithSmallOrderMulGroup;
 use group::ff::Field;
 
 use super::{
-    Basis, Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation,
+    column::read_window, Basis, Coeff, Column, EvaluationDomain, ExtendedLagrangeCoeff,
+    LagrangeCoeff, Polynomial, Rotation,
 };
 use crate::multicore;
 
@@ -33,6 +34,9 @@ fn get_chunk_params(poly_len: usize) -> (usize, usize) {
 
     (chunk_size, num_chunks)
 }
+
+/// The largest chunk to evaluate at once when polynomials are read from disk.
+const SPILLED_CHUNK: usize = 1 << 13;
 
 /// A reference to a polynomial registered with an [`Evaluator`].
 #[derive(Clone, Copy)]
@@ -91,8 +95,8 @@ impl<E, B: Basis> AstLeaf<E, B> {
 /// - The references are then used to build up a [`Ast`] that represents the overall
 ///   operations to be applied to the polynomials.
 /// - Finally, we call [`Evaluator::evaluate`] passing in the [`Ast`].
-pub(crate) struct Evaluator<E, F: Field, B: Basis> {
-    polys: Vec<Polynomial<F, B>>,
+pub(crate) struct Evaluator<'a, E, F: Field, B: Basis> {
+    polys: Vec<Column<'a, F, B>>,
     _context: E,
 }
 
@@ -102,27 +106,48 @@ pub(crate) struct Evaluator<E, F: Field, B: Basis> {
 /// an evaluator will only be used to evaluate [`Ast`]s containing [`AstLeaf`]s obtained
 /// from itself. It should be set to the empty closure `|| {}`, because anonymous closures
 /// all have unique types.
-pub(crate) fn new_evaluator<E: Fn() + Clone, F: Field, B: Basis>(context: E) -> Evaluator<E, F, B> {
+pub(crate) fn new_evaluator<'a, E: Fn() + Clone, F: Field, B: Basis>(
+    context: E,
+) -> Evaluator<'a, E, F, B> {
     Evaluator {
         polys: vec![],
         _context: context,
     }
 }
 
-impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
+impl<'a, E, F: Field, B: Basis> Evaluator<'a, E, F, B> {
     /// Registers the given polynomial for use in this evaluation context.
     ///
     /// This API treats each registered polynomial as unique, even if the same polynomial
     /// is added multiple times.
-    pub(crate) fn register_poly(&mut self, poly: Polynomial<F, B>) -> AstLeaf<E, B> {
+    pub(crate) fn register_poly(&mut self, poly: impl Into<Column<'a, F, B>>) -> AstLeaf<E, B> {
         let index = self.polys.len();
-        self.polys.push(poly);
+        self.polys.push(poly.into());
 
         AstLeaf {
             index,
             rotation: Rotation::cur(),
             _evaluator: PhantomData,
         }
+    }
+
+    /// The same context with every polynomial in a scratch file in `dir`.
+    pub(crate) fn spill(&self, dir: &std::path::Path) -> std::io::Result<Evaluator<'_, E, F, B>>
+    where
+        E: Copy,
+        F: WithSmallOrderMulGroup<3>,
+    {
+        Ok(Evaluator {
+            polys: self
+                .polys
+                .iter()
+                .map(|column| match column {
+                    Column::Resident(poly) => Column::spill(poly, dir),
+                    Column::Spilled { .. } => Ok(column.borrowed()),
+                })
+                .collect::<Result<_, _>>()?,
+            _context: self._context,
+        })
     }
 
     /// Evaluates the given polynomial operation against this context.
@@ -138,14 +163,19 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
     {
         // We're working in a single basis, so all polynomials are the same length.
         let poly_len = self.polys.first().unwrap().len();
-        let (chunk_size, _num_chunks) = get_chunk_params(poly_len);
+        let (mut chunk_size, _num_chunks) = get_chunk_params(poly_len);
+        if self.polys.iter().any(Column::is_spilled) {
+            // Each thread holds a few chunks at once, which should not add up to more
+            // than what is on disk saves.
+            chunk_size = cmp::min(chunk_size, SPILLED_CHUNK);
+        }
 
         struct AstContext<'a, F: Field, B: Basis> {
             domain: &'a EvaluationDomain<F>,
             poly_len: usize,
             chunk_size: usize,
             chunk_index: usize,
-            polys: &'a [Polynomial<F, B>],
+            polys: &'a [Column<'a, F, B>],
         }
 
         fn recurse<E, F: WithSmallOrderMulGroup<3>, B: BasisOps>(
@@ -224,165 +254,6 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
                 });
             }
         });
-        result
-    }
-}
-
-/// Open a new, private scratch file in `dir` that vanishes when it is closed: the
-/// name is unique, so provers sharing a directory cannot touch each other's data,
-/// and it is unlinked at once, so its space is reclaimed even after an OOM kill.
-fn scratch_file(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("zk_ooc_{}_{}.bin", std::process::id(), id));
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(f) => {
-                std::fs::remove_file(&path)?;
-                return Ok(f);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-impl<E, F: WithSmallOrderMulGroup<3>> Evaluator<E, F, ExtendedLagrangeCoeff> {
-    /// Out-of-core twin of [`Evaluator::evaluate`] for the quotient (extended basis).
-    /// Spills each registered coset to a scratch file and reads only the chunk window
-    /// each `Ast::Poly` leaf needs — the same range [`Evaluator::evaluate`] would take,
-    /// with the rotation handled as a cyclic window — so the cosets need not all be
-    /// resident at once. Byte-for-byte identical to `evaluate`; scratch lives in `dir`.
-    pub(crate) fn evaluate_ooc(
-        &self,
-        ast: &Ast<E, F, ExtendedLagrangeCoeff>,
-        domain: &EvaluationDomain<F>,
-        dir: &std::path::Path,
-    ) -> Polynomial<F, ExtendedLagrangeCoeff>
-    where
-        E: Copy + Send + Sync,
-    {
-        use std::os::unix::fs::FileExt;
-
-        let poly_len = self.polys.first().unwrap().len();
-        let (chunk_size, _num_chunks) = get_chunk_params(poly_len);
-        let width = F::Repr::default().as_ref().len();
-
-        // Spill every registered coset to its own scratch file (to_repr records).
-        let files: Vec<std::fs::File> = self
-            .polys
-            .iter()
-            .map(|poly| {
-                let f = scratch_file(dir).expect("create scratch");
-                let mut buf = vec![0u8; poly.len() * width];
-                for (v, c) in poly.values.iter().zip(buf.chunks_exact_mut(width)) {
-                    c.copy_from_slice(v.to_repr().as_ref());
-                }
-                f.write_all_at(&buf, 0).expect("spill coset");
-                f
-            })
-            .collect();
-
-        struct AstContext<'a, F: Field> {
-            domain: &'a EvaluationDomain<F>,
-            poly_len: usize,
-            chunk_size: usize,
-            chunk_index: usize,
-            files: &'a [std::fs::File],
-            width: usize,
-        }
-
-        fn recurse<E, F: WithSmallOrderMulGroup<3>>(
-            ast: &Ast<E, F, ExtendedLagrangeCoeff>,
-            ctx: &AstContext<'_, F>,
-        ) -> Vec<F> {
-            match ast {
-                Ast::Poly(leaf) => ctx.domain.get_chunk_of_rotated_extended_from_file(
-                    &ctx.files[leaf.index],
-                    ctx.width,
-                    leaf.rotation,
-                    ctx.chunk_size,
-                    ctx.chunk_index,
-                ),
-                Ast::Add(a, b) => {
-                    let mut lhs = recurse(a, ctx);
-                    let rhs = recurse(b, ctx);
-                    for (lhs, rhs) in lhs.iter_mut().zip(rhs.iter()) {
-                        *lhs += *rhs;
-                    }
-                    lhs
-                }
-                Ast::Mul(AstMul(a, b)) => {
-                    let mut lhs = recurse(a, ctx);
-                    let rhs = recurse(b, ctx);
-                    for (lhs, rhs) in lhs.iter_mut().zip(rhs.iter()) {
-                        *lhs *= *rhs;
-                    }
-                    lhs
-                }
-                Ast::Scale(a, scalar) => {
-                    let mut lhs = recurse(a, ctx);
-                    for lhs in lhs.iter_mut() {
-                        *lhs *= scalar;
-                    }
-                    lhs
-                }
-                Ast::DistributePowers(terms, base) => terms.iter().fold(
-                    <ExtendedLagrangeCoeff as BasisOps>::constant_term(
-                        ctx.poly_len,
-                        ctx.chunk_size,
-                        ctx.chunk_index,
-                        F::ZERO,
-                    ),
-                    |mut acc, term| {
-                        let term = recurse(term, ctx);
-                        for (acc, term) in acc.iter_mut().zip(term) {
-                            *acc *= base;
-                            *acc += term;
-                        }
-                        acc
-                    },
-                ),
-                Ast::LinearTerm(scalar) => <ExtendedLagrangeCoeff as BasisOps>::linear_term(
-                    ctx.domain,
-                    ctx.poly_len,
-                    ctx.chunk_size,
-                    ctx.chunk_index,
-                    *scalar,
-                ),
-                Ast::ConstantTerm(scalar) => <ExtendedLagrangeCoeff as BasisOps>::constant_term(
-                    ctx.poly_len,
-                    ctx.chunk_size,
-                    ctx.chunk_index,
-                    *scalar,
-                ),
-            }
-        }
-
-        let mut result = <ExtendedLagrangeCoeff as BasisOps>::empty_poly(domain);
-        multicore::scope(|scope| {
-            for (chunk_index, out) in result.chunks_mut(chunk_size).enumerate() {
-                let files = &files;
-                scope.spawn(move |_| {
-                    let ctx = AstContext {
-                        domain,
-                        poly_len,
-                        chunk_size,
-                        chunk_index,
-                        files,
-                        width,
-                    };
-                    out.copy_from_slice(&recurse(ast, &ctx));
-                });
-            }
-        });
-
         result
     }
 }
@@ -620,9 +491,24 @@ pub(crate) trait BasisOps: Basis {
         domain: &EvaluationDomain<F>,
         chunk_size: usize,
         chunk_index: usize,
-        poly: &Polynomial<F, Self>,
+        poly: &Column<'_, F, Self>,
         rotation: Rotation,
     ) -> Vec<F>;
+}
+
+/// The chunk with index `chunk_index` of the polynomial in `file`, rotated left by
+/// `rotation` places.
+fn read_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
+    file: &std::fs::File,
+    len: usize,
+    rotation: i64,
+    chunk_size: usize,
+    chunk_index: usize,
+) -> Vec<F> {
+    let start = chunk_size * chunk_index;
+    let rotation = rotation.rem_euclid(len as i64) as usize;
+    let count = cmp::min(chunk_size, len - start);
+    read_window(file, len, start + rotation, count).expect("cannot read back a scratch file")
 }
 
 impl BasisOps for Coeff {
@@ -671,7 +557,7 @@ impl BasisOps for Coeff {
         _: &EvaluationDomain<F>,
         _: usize,
         _: usize,
-        _: &Polynomial<F, Self>,
+        _: &Column<'_, F, Self>,
         _: Rotation,
     ) -> Vec<F> {
         panic!("Can't rotate polynomials in the standard basis")
@@ -717,10 +603,15 @@ impl BasisOps for LagrangeCoeff {
         _: &EvaluationDomain<F>,
         chunk_size: usize,
         chunk_index: usize,
-        poly: &Polynomial<F, Self>,
+        poly: &Column<'_, F, Self>,
         rotation: Rotation,
     ) -> Vec<F> {
-        poly.get_chunk_of_rotated(rotation, chunk_size, chunk_index)
+        match poly {
+            Column::Resident(poly) => poly.get_chunk_of_rotated(rotation, chunk_size, chunk_index),
+            Column::Spilled { file, len } => {
+                read_chunk_of_rotated(file, *len, rotation.0.into(), chunk_size, chunk_index)
+            }
+        }
     }
 }
 
@@ -766,10 +657,18 @@ impl BasisOps for ExtendedLagrangeCoeff {
         domain: &EvaluationDomain<F>,
         chunk_size: usize,
         chunk_index: usize,
-        poly: &Polynomial<F, Self>,
+        poly: &Column<'_, F, Self>,
         rotation: Rotation,
     ) -> Vec<F> {
-        domain.get_chunk_of_rotated_extended(poly, rotation, chunk_size, chunk_index)
+        match poly {
+            Column::Resident(poly) => {
+                domain.get_chunk_of_rotated_extended(poly, rotation, chunk_size, chunk_index)
+            }
+            Column::Spilled { file, len } => {
+                let rotation = i64::from(rotation.0) * domain.extension_factor() as i64;
+                read_chunk_of_rotated(file, *len, rotation, chunk_size, chunk_index)
+            }
+        }
     }
 }
 
@@ -804,7 +703,7 @@ mod tests {
 
         fn test_case<E: Copy + Send + Sync, B: BasisOps>(
             k: u32,
-            mut evaluator: Evaluator<E, pallas::Base, B>,
+            mut evaluator: Evaluator<'_, E, pallas::Base, B>,
         ) {
             // Instantiate the evaluator with a trivial polynomial.
             let domain = EvaluationDomain::new(1, k);
