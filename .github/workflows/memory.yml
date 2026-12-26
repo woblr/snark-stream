@@ -88,9 +88,10 @@ jobs:
           set -euo pipefail
           bin=target/release/examples/out-of-core
           dir=$(mktemp -d -p /var/tmp)
-          for mode in ram disk; do $bin $mode "$ZCASH_K" "$dir"; done | tee out.txt
+          $bin params "$ZCASH_K" params
+          for mode in ram disk; do $bin $mode "$ZCASH_K" params "$dir"; done | tee out.txt
           sudo systemd-run --scope -q -p MemoryMax="$ZCASH_BUDGET" -p MemorySwapMax=0 -- \
-            $bin disk "$ZCASH_K" "$dir" | tee -a out.txt
+            $bin disk "$ZCASH_K" params "$dir" | tee -a out.txt
           test "$(grep -c 'verify=OK' out.txt)" -eq 3
           test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
 

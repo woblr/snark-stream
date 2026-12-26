@@ -196,28 +196,31 @@ builds an `Ast` of the gate / permutation / lookup expressions, and calls
 parallel chunks — `get_chunk_of_rotated` pulls each registered coset's chunk. The
 wall is `Evaluator.polys`: every coset resident at once.
 
-That engine is *already* chunked, so the out-of-core mapping is even more direct.
-`evaluate_ooc` (in `halo2-zcash-quotient-ooc.patch`, 215 lines across
-`poly/evaluator.rs`, `poly/domain.rs`, `plonk/vanishing/prover.rs`) spills each
-registered coset to a scratch file and reads only the chunk window each `Ast::Poly`
-leaf needs — the same range `get_chunk_of_rotated_extended` would take, the
-rotation handled as a cyclic window — so the cosets need not all be resident. No
-extra dependency; it reuses the field's `PrimeField::to_repr` for the scratch
-records.
+That engine is *already* chunked, so reading from disk maps onto it directly. An
+evaluator now registers `poly::Column`s (`poly/column.rs`), each either in RAM, borrowed
+where possible, or in a scratch file; for the latter a leaf reads the window that
+`get_chunk_of_rotated_extended` would have copied. Chunks are then at most `2^13` rows, as
+every thread holds several.
 
-Verified **byte-for-byte identical** to in-core `evaluate` across the whole
-`halo2_proofs` test suite (`plonk_api` — custom gates + copy constraints + lookup —
-plus every unit/integration proof), via `SS_CHECK_OOC`:
+`keygen_pk_to_disk(params, vk, circuit, dir)` is `keygen_pk` with each extended coset
+written out before the next is computed. With such a key `create_proof` stores its own
+cosets in `dir` as well. Still in RAM: the generators, every polynomial at its `2^k` size,
+and the quotient itself over the extended domain.
+
+Two checks that nothing changes: `plonk_api` proves its circuit (custom gates, copy
+constraints, lookup) with both kinds of key and compares the bytes, and with
+`SS_CHECK_OOC` every proof in the test suite evaluates its quotient both ways.
 
 The patched fork is vendored at `halo2-zcash/` in the repo root (zcash/halo2 at
 `261faac`, trimmed to the `halo2_proofs` crate), so there is nothing to clone or
-apply — the patch here is the exact diff against upstream, for review.
+apply: `halo2-zcash-quotient-ooc.patch` is the exact diff against upstream, for review.
 
 ```sh
 cd halo2-zcash             # from the repo root
 SS_CHECK_OOC=1 cargo test -p halo2_proofs --release -- --nocapture
 #   -> "SS_CHECK_OOC: out-of-core quotient == in-core, N extended values"  (every proof)
+cargo build --release -p halo2_proofs --example out-of-core
+target/release/examples/out-of-core params 18 /var/tmp/params   # minutes, but only once
+target/release/examples/out-of-core ram    18 /var/tmp/params
+target/release/examples/out-of-core disk   18 /var/tmp/params /var/tmp
 ```
-
-So the quotient tiling is not specific to the KZG fork or the per-row evaluator —
-it holds on the original halo2 prover and its `Ast` evaluator too, bit-identically.

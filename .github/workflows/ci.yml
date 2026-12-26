@@ -127,10 +127,11 @@ jobs:
           bin=$PWD/target/release/examples/out-of-core
           dir=$(mktemp -d -p /var/tmp)
           limit=96M
+          $bin params 16 params
           capped() { sudo systemd-run --scope -q -p MemoryMax=$limit -p MemorySwapMax=0 -- "$@"; }
-          rc=0; capped "$bin" ram 16 || rc=$?
+          rc=0; capped "$bin" ram 16 params || rc=$?
           test "$rc" -eq 137
-          { $bin ram 16; capped "$bin" disk 16 "$dir"; } | tee out.txt
+          { $bin ram 16 params; capped "$bin" disk 16 params "$dir"; } | tee out.txt
           test "$(grep -c 'verify=OK' out.txt)" -eq 2
           test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
           test -z "$(ls -A "$dir")"

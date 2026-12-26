@@ -1,8 +1,13 @@
 //! snark-stream: key generation and one proof with the extended cosets in RAM or on disk,
 //! for comparing their peak RSS. The proofs are the same.
 //!
-//!   out-of-core ram|disk <k> [scratch dir]
+//!   out-of-core params <k> <params file>
+//!   out-of-core ram|disk <k> <params file> [scratch dir]
+//!
+//! The parameters are made once and read back, as that takes far longer than a proof.
 
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -132,16 +137,30 @@ fn peak_rss_mb() -> Option<u64> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let (mode, k) = match (args.get(1), args.get(2).and_then(|k| k.parse().ok())) {
-        (Some(mode), Some(k)) if (mode == "ram" || mode == "disk") && k >= 5 => (mode, k),
+    let k = args.get(2).and_then(|k| k.parse().ok());
+    let (mode, k, params) = match (args.get(1).map(String::as_str), k, args.get(3)) {
+        (Some(mode), Some(k), Some(params))
+            if ["params", "ram", "disk"].contains(&mode) && k >= 5 =>
+        {
+            (mode, k, params)
+        }
         _ => {
-            eprintln!("usage: out-of-core ram|disk <k >= 5> [scratch dir]");
+            eprintln!("usage: out-of-core params|ram|disk <k >= 5> <params file> [scratch dir]");
             std::process::exit(2);
         }
     };
-    let dir = args.get(3).map_or("/var/tmp", String::as_str);
+    if mode == "params" {
+        let mut file = BufWriter::new(File::create(params).expect("create the params file"));
+        Params::<EqAffine>::new(k)
+            .write(&mut file)
+            .and_then(|_| file.flush())
+            .expect("write the params file");
+        return;
+    }
+    let dir = args.get(4).map_or("/var/tmp", String::as_str);
 
-    let params: Params<EqAffine> = Params::new(k);
+    let mut file = BufReader::new(File::open(params).expect("open the params file"));
+    let params: Params<EqAffine> = Params::read(&mut file).expect("read the params file");
     let circuit = Chain {
         a: Value::known(Fp::from(7)),
         k,
