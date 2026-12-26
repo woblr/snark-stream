@@ -87,8 +87,8 @@ impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
         pk: &ProvingKey<C>,
         params: &Params<C>,
         domain: &EvaluationDomain<C::Scalar>,
-        value_evaluator: &poly::Evaluator<Ev, C::Scalar, LagrangeCoeff>,
-        coset_evaluator: &mut poly::Evaluator<Ec, C::Scalar, ExtendedLagrangeCoeff>,
+        value_evaluator: &poly::Evaluator<'_, Ev, C::Scalar, LagrangeCoeff>,
+        coset_evaluator: &mut poly::Evaluator<'_, Ec, C::Scalar, ExtendedLagrangeCoeff>,
         theta: ChallengeTheta<C>,
         advice_values: &'a [poly::AstLeaf<Ev, LagrangeCoeff>],
         fixed_values: &'a [poly::AstLeaf<Ev, LagrangeCoeff>],
@@ -223,9 +223,9 @@ impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
         transcript.write_point(permuted_table_commitment)?;
 
         let permuted_input_coset = coset_evaluator
-            .register_poly(pk.vk.domain.coeff_to_extended(permuted_input_poly.clone()));
+            .register_poly(pk.store(pk.vk.domain.coeff_to_extended(permuted_input_poly.clone()))?);
         let permuted_table_coset = coset_evaluator
-            .register_poly(pk.vk.domain.coeff_to_extended(permuted_table_poly.clone()));
+            .register_poly(pk.store(pk.vk.domain.coeff_to_extended(permuted_table_poly.clone()))?);
 
         Ok(Permuted {
             compressed_input_expression,
@@ -261,7 +261,7 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
         params: &Params<C>,
         beta: ChallengeBeta<C>,
         gamma: ChallengeGamma<C>,
-        evaluator: &mut poly::Evaluator<Ev, C::Scalar, ExtendedLagrangeCoeff>,
+        evaluator: &mut poly::Evaluator<'_, Ev, C::Scalar, ExtendedLagrangeCoeff>,
         mut rng: R,
         transcript: &mut T,
     ) -> Result<Committed<C, Ev>, Error> {
@@ -379,7 +379,8 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
         let product_blind = Blind(C::Scalar::random(rng));
         let product_commitment = params.commit_lagrange(&z, product_blind).to_affine();
         let z = pk.vk.domain.lagrange_to_coeff(z);
-        let product_coset = evaluator.register_poly(pk.vk.domain.coeff_to_extended(z.clone()));
+        let product_coset =
+            evaluator.register_poly(pk.store(pk.vk.domain.coeff_to_extended(z.clone()))?);
 
         // Hash product commitment
         transcript.write_point(product_commitment)?;

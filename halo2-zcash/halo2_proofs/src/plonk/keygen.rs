@@ -1,6 +1,6 @@
 #![allow(clippy::int_plus_one)]
 
-use std::ops::Range;
+use std::{ops::Range, path::Path};
 
 use ff::{Field, FromUniformBytes};
 use group::Curve;
@@ -16,7 +16,7 @@ use crate::{
     arithmetic::CurveAffine,
     circuit::Value,
     poly::{
-        batch_invert_assigned,
+        self, batch_invert_assigned,
         commitment::{Blind, Params},
         EvaluationDomain,
     },
@@ -253,6 +253,35 @@ where
     C: CurveAffine,
     ConcreteCircuit: Circuit<C::Scalar>,
 {
+    build_pk(params, vk, circuit, None)
+}
+
+/// snark-stream: [`keygen_pk`], but with the extended cosets, the bulk of the key, in
+/// scratch files in `scratch`. The prover then keeps its own cosets there too, and reads
+/// them a chunk at a time. The proofs are the same.
+pub fn keygen_pk_to_disk<C, ConcreteCircuit>(
+    params: &Params<C>,
+    vk: VerifyingKey<C>,
+    circuit: &ConcreteCircuit,
+    scratch: &Path,
+) -> Result<ProvingKey<C>, Error>
+where
+    C: CurveAffine,
+    ConcreteCircuit: Circuit<C::Scalar>,
+{
+    build_pk(params, vk, circuit, Some(scratch))
+}
+
+fn build_pk<C, ConcreteCircuit>(
+    params: &Params<C>,
+    vk: VerifyingKey<C>,
+    circuit: &ConcreteCircuit,
+    scratch: Option<&Path>,
+) -> Result<ProvingKey<C>, Error>
+where
+    C: CurveAffine,
+    ConcreteCircuit: Circuit<C::Scalar>,
+{
     let mut cs = ConstraintSystem::default();
     let config = ConcreteCircuit::configure(&mut cs);
 
@@ -294,19 +323,20 @@ where
 
     let fixed_cosets = fixed_polys
         .iter()
-        .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
-        .collect();
+        .map(|poly| poly::Column::store(vk.domain.coeff_to_extended(poly.clone()), scratch))
+        .collect::<Result<_, _>>()?;
 
-    let permutation_pk = assembly
-        .permutation
-        .build_pk(params, &vk.domain, &cs.permutation);
+    let permutation_pk =
+        assembly
+            .permutation
+            .build_pk(params, &vk.domain, &cs.permutation, scratch)?;
 
     // Compute l_0(X)
     // TODO: this can be done more efficiently
     let mut l0 = vk.domain.empty_lagrange();
     l0[0] = C::Scalar::ONE;
     let l0 = vk.domain.lagrange_to_coeff(l0);
-    let l0 = vk.domain.coeff_to_extended(l0);
+    let l0 = poly::Column::store(vk.domain.coeff_to_extended(l0), scratch)?;
 
     // Compute l_blind(X) which evaluates to 1 for each blinding factor row
     // and 0 otherwise over the domain.
@@ -315,14 +345,14 @@ where
         *evaluation = C::Scalar::ONE;
     }
     let l_blind = vk.domain.lagrange_to_coeff(l_blind);
-    let l_blind = vk.domain.coeff_to_extended(l_blind);
+    let l_blind = poly::Column::store(vk.domain.coeff_to_extended(l_blind), scratch)?;
 
     // Compute l_last(X) which evaluates to 1 on the first inactive row (just
     // before the blinding factors) and 0 otherwise over the domain
     let mut l_last = vk.domain.empty_lagrange();
     l_last[params.n as usize - cs.blinding_factors() - 1] = C::Scalar::ONE;
     let l_last = vk.domain.lagrange_to_coeff(l_last);
-    let l_last = vk.domain.coeff_to_extended(l_last);
+    let l_last = poly::Column::store(vk.domain.coeff_to_extended(l_last), scratch)?;
 
     Ok(ProvingKey {
         vk,
@@ -333,5 +363,6 @@ where
         fixed_polys,
         fixed_cosets,
         permutation: permutation_pk,
+        scratch: scratch.map(Path::to_path_buf),
     })
 }

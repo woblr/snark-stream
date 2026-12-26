@@ -60,7 +60,7 @@ impl Argument {
         instance: &[Polynomial<C::Scalar, LagrangeCoeff>],
         beta: ChallengeBeta<C>,
         gamma: ChallengeGamma<C>,
-        evaluator: &mut poly::Evaluator<Ev, C::Scalar, ExtendedLagrangeCoeff>,
+        evaluator: &mut poly::Evaluator<'_, Ev, C::Scalar, ExtendedLagrangeCoeff>,
         mut rng: R,
         transcript: &mut T,
     ) -> Result<Committed<C, Ev>, Error> {
@@ -175,7 +175,7 @@ impl Argument {
             let permutation_product_poly = z.clone();
 
             let permutation_product_coset =
-                evaluator.register_poly(domain.coeff_to_extended(z.clone()));
+                evaluator.register_poly(pk.store(domain.coeff_to_extended(z))?);
 
             let permutation_product_commitment =
                 permutation_product_commitment_projective.to_affine();

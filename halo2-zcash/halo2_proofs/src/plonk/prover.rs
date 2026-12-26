@@ -20,7 +20,7 @@ use crate::{
         self,
         commitment::{Blind, Params},
         multiopen::{self, ProverQuery},
-        Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial,
+        Coeff, LagrangeCoeff, Polynomial,
     },
 };
 use crate::{
@@ -70,7 +70,6 @@ pub fn create_proof<
     struct InstanceSingle<C: CurveAffine> {
         pub instance_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
         pub instance_polys: Vec<Polynomial<C::Scalar, Coeff>>,
-        pub instance_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
     }
 
     let instance: Vec<InstanceSingle<C>> = instances
@@ -112,15 +111,9 @@ pub fn create_proof<
                 })
                 .collect();
 
-            let instance_cosets: Vec<_> = instance_polys
-                .iter()
-                .map(|poly| domain.coeff_to_extended(poly.clone()))
-                .collect();
-
             Ok(InstanceSingle {
                 instance_values,
                 instance_polys,
-                instance_cosets,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -128,11 +121,10 @@ pub fn create_proof<
     struct AdviceSingle<C: CurveAffine> {
         pub advice_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
         pub advice_polys: Vec<Polynomial<C::Scalar, Coeff>>,
-        pub advice_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
         pub advice_blinds: Vec<Blind<C::Scalar>>,
     }
 
-    let advice: Vec<AdviceSingle<C>> = circuits
+    let mut advice: Vec<AdviceSingle<C>> = circuits
         .iter()
         .zip(instances.iter())
         .map(|(circuit, instances)| -> Result<AdviceSingle<C>, Error> {
@@ -322,15 +314,9 @@ pub fn create_proof<
                 .map(|poly| domain.lagrange_to_coeff(poly))
                 .collect();
 
-            let advice_cosets: Vec<_> = advice_polys
-                .iter()
-                .map(|poly| domain.coeff_to_extended(poly.clone()))
-                .collect();
-
             Ok(AdviceSingle {
                 advice_values: advice,
                 advice_polys,
-                advice_cosets,
                 advice_blinds,
             })
         })
@@ -343,7 +329,7 @@ pub fn create_proof<
     let fixed_values: Vec<_> = pk
         .fixed_values
         .iter()
-        .map(|poly| value_evaluator.register_poly(poly.clone()))
+        .map(|poly| value_evaluator.register_poly(poly))
         .collect();
 
     // Register advice values with the polynomial evaluator.
@@ -353,7 +339,7 @@ pub fn create_proof<
             advice
                 .advice_values
                 .iter()
-                .map(|poly| value_evaluator.register_poly(poly.clone()))
+                .map(|poly| value_evaluator.register_poly(poly))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -365,7 +351,7 @@ pub fn create_proof<
             instance
                 .instance_values
                 .iter()
-                .map(|poly| value_evaluator.register_poly(poly.clone()))
+                .map(|poly| value_evaluator.register_poly(poly))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -377,7 +363,7 @@ pub fn create_proof<
     let fixed_cosets: Vec<_> = pk
         .fixed_cosets
         .iter()
-        .map(|poly| coset_evaluator.register_poly(poly.clone()))
+        .map(|poly| coset_evaluator.register_poly(poly.borrowed()))
         .collect();
 
     // Register advice cosets with the polynomial evaluator.
@@ -385,37 +371,43 @@ pub fn create_proof<
         .iter()
         .map(|advice| {
             advice
-                .advice_cosets
+                .advice_polys
                 .iter()
-                .map(|poly| coset_evaluator.register_poly(poly.clone()))
-                .collect::<Vec<_>>()
+                .map(|poly| {
+                    let coset = pk.store(domain.coeff_to_extended(poly.clone()))?;
+                    Ok(coset_evaluator.register_poly(coset))
+                })
+                .collect::<Result<Vec<_>, Error>>()
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     // Register instance cosets with the polynomial evaluator.
     let instance_cosets: Vec<_> = instance
         .iter()
         .map(|instance| {
             instance
-                .instance_cosets
+                .instance_polys
                 .iter()
-                .map(|poly| coset_evaluator.register_poly(poly.clone()))
-                .collect::<Vec<_>>()
+                .map(|poly| {
+                    let coset = pk.store(domain.coeff_to_extended(poly.clone()))?;
+                    Ok(coset_evaluator.register_poly(coset))
+                })
+                .collect::<Result<Vec<_>, Error>>()
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     // Register permutation cosets with the polynomial evaluator.
     let permutation_cosets: Vec<_> = pk
         .permutation
         .cosets
         .iter()
-        .map(|poly| coset_evaluator.register_poly(poly.clone()))
+        .map(|poly| coset_evaluator.register_poly(poly.borrowed()))
         .collect();
 
     // Register boundary polynomials used in the lookup and permutation arguments.
-    let l0 = coset_evaluator.register_poly(pk.l0.clone());
-    let l_blind = coset_evaluator.register_poly(pk.l_blind.clone());
-    let l_last = coset_evaluator.register_poly(pk.l_last.clone());
+    let l0 = coset_evaluator.register_poly(pk.l0.borrowed());
+    let l_blind = coset_evaluator.register_poly(pk.l_blind.borrowed());
+    let l_last = coset_evaluator.register_poly(pk.l_last.borrowed());
 
     // Sample theta challenge for keeping lookup columns linearly independent
     let theta: ChallengeTheta<_> = transcript.squeeze_challenge_scalar();
@@ -452,6 +444,7 @@ pub fn create_proof<
                 .collect()
         })
         .collect::<Result<Vec<_>, _>>()?;
+    drop(value_evaluator);
 
     // Sample beta challenge
     let beta: ChallengeBeta<_> = transcript.squeeze_challenge_scalar();
@@ -479,6 +472,11 @@ pub fn create_proof<
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+
+    // From here on only the coefficients of the advice columns are needed.
+    for advice in &mut advice {
+        advice.advice_values = vec![];
+    }
 
     let lookups: Vec<Vec<lookup::prover::Committed<C, _>>> = lookups
         .into_iter()

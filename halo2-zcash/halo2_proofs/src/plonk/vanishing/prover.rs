@@ -71,7 +71,7 @@ impl<C: CurveAffine> Committed<C> {
         self,
         params: &Params<C>,
         domain: &EvaluationDomain<C::Scalar>,
-        evaluator: poly::Evaluator<Ev, C::Scalar, ExtendedLagrangeCoeff>,
+        evaluator: poly::Evaluator<'_, Ev, C::Scalar, ExtendedLagrangeCoeff>,
         expressions: impl Iterator<Item = poly::Ast<Ev, C::Scalar, ExtendedLagrangeCoeff>>,
         y: ChallengeY<C>,
         mut rng: R,
@@ -81,22 +81,22 @@ impl<C: CurveAffine> Committed<C> {
         let h_ast = poly::Ast::distribute_powers(expressions, *y); // Fold the gates together with the y challenge
         let h_poly = evaluator.evaluate(&h_ast, domain); // Evaluate the h(X) polynomial
 
-        // snark-stream: recompute the quotient out-of-core (each registered coset
-        // spilled to disk, read a chunk window at a time through the same Ast
-        // evaluator) and assert it is byte-identical to the in-core one.
+        // snark-stream: evaluate it again with every coset in a scratch file, read a chunk
+        // at a time, and check that nothing changes.
         if std::env::var("SS_CHECK_OOC").is_ok() {
             let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
-            let h_ooc = evaluator.evaluate_ooc(&h_ast, domain, std::path::Path::new(&dir));
+            let spilled = evaluator.spill(std::path::Path::new(&dir))?;
             assert_eq!(
                 h_poly[..],
-                h_ooc[..],
-                "SS_CHECK_OOC: evaluate_ooc != evaluate"
+                spilled.evaluate(&h_ast, domain)[..],
+                "SS_CHECK_OOC: the quotient differs with the cosets on disk"
             );
             eprintln!(
                 "SS_CHECK_OOC: out-of-core quotient == in-core, {} extended values",
                 h_poly.len()
             );
         }
+        drop(evaluator);
 
         // Divide by t(X) = X^{params.n} - 1.
         let h_poly = domain.divide_by_vanishing_poly(h_poly);
