@@ -1,18 +1,15 @@
-use std::{io, path::Path};
+use std::{io, iter, path::Path};
 
-use group::{
-    ff::{Field, PrimeField},
-    Curve,
-};
+use group::{ff::WithSmallOrderMulGroup, Curve};
 
 use super::{Argument, ProvingKey, VerifyingKey};
 use crate::{
-    arithmetic::CurveAffine,
+    arithmetic::{parallelize, CurveAffine},
     plonk::{Any, Column, Error},
     poly::{
         self,
         commitment::{Blind, Params},
-        EvaluationDomain,
+        EvaluationDomain, LagrangeCoeff, Polynomial,
     },
 };
 
@@ -102,113 +99,65 @@ impl Assembly {
         Ok(())
     }
 
+    /// The permutation polynomials, computed one by one from the description in the
+    /// assembly.
+    fn into_polys<F: WithSmallOrderMulGroup<3>>(
+        self,
+        domain: &EvaluationDomain<F>,
+    ) -> impl Iterator<Item = Polynomial<F, LagrangeCoeff>> + '_ {
+        let mapping = self.mapping;
+        // The rest of the assembly is only needed to build the mapping.
+        drop((self.aux, self.sizes));
+
+        // Compute [omega^0, omega^1, ..., omega^{params.n - 1}]
+        let mut omega_powers = domain.empty_lagrange();
+        let mut cur = F::ONE;
+        for power in omega_powers.iter_mut() {
+            *power = cur;
+            cur *= &domain.get_omega();
+        }
+        // Compute [\delta^0, \delta^1, ..., \delta^m]
+        let deltas: Vec<_> = iter::successors(Some(F::ONE), |delta| Some(*delta * F::DELTA))
+            .take(mapping.len())
+            .collect();
+
+        mapping.into_iter().map(move |mapping| {
+            let mut poly = domain.empty_lagrange();
+            parallelize(&mut poly, |poly, start| {
+                for (value, (i, j)) in poly.iter_mut().zip(&mapping[start..]) {
+                    *value = deltas[*i] * omega_powers[*j];
+                }
+            });
+            poly
+        })
+    }
+
     pub(crate) fn build_vk<C: CurveAffine>(
         self,
         params: &Params<C>,
         domain: &EvaluationDomain<C::Scalar>,
-        p: &Argument,
     ) -> VerifyingKey<C> {
-        // Compute [omega^0, omega^1, ..., omega^{params.n - 1}]
-        let mut omega_powers = Vec::with_capacity(params.n as usize);
-        {
-            let mut cur = C::Scalar::ONE;
-            for _ in 0..params.n {
-                omega_powers.push(cur);
-                cur *= &domain.get_omega();
-            }
+        VerifyingKey {
+            commitments: self
+                .into_polys(domain)
+                .map(|poly| params.commit_lagrange(&poly, Blind::default()).to_affine())
+                .collect(),
         }
-
-        // Compute [omega_powers * \delta^0, omega_powers * \delta^1, ..., omega_powers * \delta^m]
-        let mut deltaomega = Vec::with_capacity(p.columns.len());
-        {
-            let mut cur = C::Scalar::ONE;
-            for _ in 0..p.columns.len() {
-                let mut omega_powers = omega_powers.clone();
-                for o in &mut omega_powers {
-                    *o *= &cur;
-                }
-
-                deltaomega.push(omega_powers);
-
-                cur *= &C::Scalar::DELTA;
-            }
-        }
-
-        // Pre-compute commitments for the URS.
-        let mut commitments = Vec::with_capacity(p.columns.len());
-        for i in 0..p.columns.len() {
-            // Computes the permutation polynomial based on the permutation
-            // description in the assembly.
-            let mut permutation_poly = domain.empty_lagrange();
-            for (j, p) in permutation_poly.iter_mut().enumerate() {
-                let (permuted_i, permuted_j) = self.mapping[i][j];
-                *p = deltaomega[permuted_i][permuted_j];
-            }
-
-            // Compute commitment to permutation polynomial
-            commitments.push(
-                params
-                    .commit_lagrange(&permutation_poly, Blind::default())
-                    .to_affine(),
-            );
-        }
-        VerifyingKey { commitments }
     }
 
     pub(crate) fn build_pk<C: CurveAffine>(
         self,
-        params: &Params<C>,
         domain: &EvaluationDomain<C::Scalar>,
-        p: &Argument,
         scratch: Option<&Path>,
     ) -> io::Result<ProvingKey<C>> {
-        // Compute [omega^0, omega^1, ..., omega^{params.n - 1}]
-        let mut omega_powers = Vec::with_capacity(params.n as usize);
-        {
-            let mut cur = C::Scalar::ONE;
-            for _ in 0..params.n {
-                omega_powers.push(cur);
-                cur *= &domain.get_omega();
-            }
-        }
-
-        // Compute [omega_powers * \delta^0, omega_powers * \delta^1, ..., omega_powers * \delta^m]
-        let mut deltaomega = Vec::with_capacity(p.columns.len());
-        {
-            let mut cur = C::Scalar::ONE;
-            for _ in 0..p.columns.len() {
-                let mut omega_powers = omega_powers.clone();
-                for o in &mut omega_powers {
-                    *o *= &cur;
-                }
-
-                deltaomega.push(omega_powers);
-
-                cur *= &C::Scalar::DELTA;
-            }
-        }
-
-        // Compute permutation polynomials, convert to coset form.
         let mut permutations = vec![];
         let mut polys = vec![];
         let mut cosets = vec![];
-        for i in 0..p.columns.len() {
-            // Computes the permutation polynomial based on the permutation
-            // description in the assembly.
-            let mut permutation_poly = domain.empty_lagrange();
-            for (j, p) in permutation_poly.iter_mut().enumerate() {
-                let (permuted_i, permuted_j) = self.mapping[i][j];
-                *p = deltaomega[permuted_i][permuted_j];
-            }
-
-            // Store permutation polynomial and precompute its coset evaluation
-            permutations.push(permutation_poly.clone());
+        for permutation_poly in self.into_polys(domain) {
+            permutations.push(poly::Column::store(permutation_poly.clone(), scratch)?);
             let poly = domain.lagrange_to_coeff(permutation_poly);
-            polys.push(poly.clone());
-            cosets.push(poly::Column::store(
-                domain.coeff_to_extended(poly),
-                scratch,
-            )?);
+            cosets.push(poly::Column::extend(domain, &poly, scratch)?);
+            polys.push(poly::Column::store(poly, scratch)?);
         }
         Ok(ProvingKey {
             permutations,

@@ -1,4 +1,4 @@
-//! snark-stream: key generation and one proof with the extended cosets in RAM or on disk,
+//! snark-stream: key generation and one proof with the polynomials in RAM or on disk,
 //! for comparing their peak RSS. The proofs are the same.
 //!
 //!   out-of-core params <k> <params file>

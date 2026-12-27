@@ -13,14 +13,14 @@ use crate::{
     poly::{
         self,
         commitment::{Blind, Params},
-        multiopen::ProverQuery,
-        Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation,
+        multiopen::ColumnQuery,
+        Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Rotation,
     },
     transcript::{EncodedChallenge, TranscriptWrite},
 };
 
 pub struct CommittedSet<C: CurveAffine, Ev> {
-    permutation_product_poly: Polynomial<C::Scalar, Coeff>,
+    permutation_product_poly: poly::Column<'static, C::Scalar, Coeff>,
     permutation_product_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
     permutation_product_blind: Blind<C::Scalar>,
 }
@@ -30,7 +30,7 @@ pub(crate) struct Committed<C: CurveAffine, Ev> {
 }
 
 pub struct ConstructedSet<C: CurveAffine> {
-    permutation_product_poly: Polynomial<C::Scalar, Coeff>,
+    permutation_product_poly: poly::Column<'static, C::Scalar, Coeff>,
     permutation_product_blind: Blind<C::Scalar>,
 }
 
@@ -55,9 +55,9 @@ impl Argument {
         params: &Params<C>,
         pk: &plonk::ProvingKey<C>,
         pkey: &ProvingKey<C>,
-        advice: &[Polynomial<C::Scalar, LagrangeCoeff>],
-        fixed: &[Polynomial<C::Scalar, LagrangeCoeff>],
-        instance: &[Polynomial<C::Scalar, LagrangeCoeff>],
+        advice: &[poly::Column<'static, C::Scalar, LagrangeCoeff>],
+        fixed: &[poly::Column<'static, C::Scalar, LagrangeCoeff>],
+        instance: &[poly::Column<'static, C::Scalar, LagrangeCoeff>],
         beta: ChallengeBeta<C>,
         gamma: ChallengeGamma<C>,
         evaluator: &mut poly::Evaluator<'_, Ev, C::Scalar, ExtendedLagrangeCoeff>,
@@ -104,10 +104,12 @@ impl Argument {
                     Any::Fixed => fixed,
                     Any::Instance => instance,
                 };
+                let values = values[column.index()].load()?;
+                let permuted_column_values = permuted_column_values.load()?;
                 parallelize(&mut modified_values, |modified_values, start| {
                     for ((modified_values, value), permuted_value) in modified_values
                         .iter_mut()
-                        .zip(values[column.index()][start..].iter())
+                        .zip(values[start..].iter())
                         .zip(permuted_column_values[start..].iter())
                     {
                         *modified_values *= &(*beta * permuted_value + &*gamma + value);
@@ -127,11 +129,11 @@ impl Argument {
                     Any::Fixed => fixed,
                     Any::Instance => instance,
                 };
+                let values = values[column.index()].load()?;
                 parallelize(&mut modified_values, |modified_values, start| {
                     let mut deltaomega = deltaomega * &omega.pow_vartime([start as u64]);
-                    for (modified_values, value) in modified_values
-                        .iter_mut()
-                        .zip(values[column.index()][start..].iter())
+                    for (modified_values, value) in
+                        modified_values.iter_mut().zip(values[start..].iter())
                     {
                         // Multiply by p_j(\omega^i) + \delta^j \omega^i \beta
                         *modified_values *= &(deltaomega * &*beta + &*gamma + value);
@@ -152,13 +154,15 @@ impl Argument {
 
             // Compute the evaluations of the permutation product polynomial
             // over our domain, starting with z[0] = 1
-            let mut z = vec![last_z];
+            let mut z = Vec::with_capacity(params.n as usize);
+            z.push(last_z);
             for row in 1..(params.n as usize) {
                 let mut tmp = z[row - 1];
 
                 tmp *= &modified_values[row - 1];
                 z.push(tmp);
             }
+            drop(modified_values);
             let mut z = domain.lagrange_from_vec(z);
             // Set blinding factors
             for z in &mut z[params.n as usize - blinding_factors..] {
@@ -172,10 +176,8 @@ impl Argument {
             let permutation_product_commitment_projective = params.commit_lagrange(&z, blind);
             let permutation_product_blind = blind;
             let z = domain.lagrange_to_coeff(z);
-            let permutation_product_poly = z.clone();
-
-            let permutation_product_coset =
-                evaluator.register_poly(pk.store(domain.coeff_to_extended(z))?);
+            let permutation_product_coset = evaluator.register_poly(pk.extend(&z)?);
+            let permutation_product_poly = pk.store(z)?;
 
             let permutation_product_commitment =
                 permutation_product_commitment_projective.to_affine();
@@ -217,46 +219,43 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Committed<C, Ev> {
         let blinding_factors = pk.vk.cs.blinding_factors();
         let last_rotation = Rotation(-((blinding_factors + 1) as i32));
 
-        let constructed = Constructed {
-            sets: self
-                .sets
-                .iter()
-                .map(|set| ConstructedSet {
-                    permutation_product_poly: set.permutation_product_poly.clone(),
+        let (sets, product_cosets): (Vec<_>, Vec<_>) = self
+            .sets
+            .into_iter()
+            .map(|set| {
+                let constructed = ConstructedSet {
+                    permutation_product_poly: set.permutation_product_poly,
                     permutation_product_blind: set.permutation_product_blind,
-                })
-                .collect(),
-        };
+                };
+                (constructed, set.permutation_product_coset)
+            })
+            .unzip();
+        let constructed = Constructed { sets };
 
         let expressions = iter::empty()
             // Enforce only for the first set.
             // l_0(X) * (1 - z_0(X)) = 0
             .chain(
-                self.sets
+                product_cosets
                     .first()
-                    .map(|first_set| (poly::Ast::one() - first_set.permutation_product_coset) * l0),
+                    .map(|first_set| (poly::Ast::one() - *first_set) * l0),
             )
             // Enforce only for the last set.
             // l_last(X) * (z_l(X)^2 - z_l(X)) = 0
-            .chain(self.sets.last().map(|last_set| {
-                ((poly::Ast::from(last_set.permutation_product_coset)
-                    * last_set.permutation_product_coset)
-                    - last_set.permutation_product_coset)
-                    * l_last
-            }))
+            .chain(
+                product_cosets.last().map(|last_set| {
+                    ((poly::Ast::from(*last_set) * *last_set) - *last_set) * l_last
+                }),
+            )
             // Except for the first set, enforce.
             // l_0(X) * (z_i(X) - z_{i-1}(\omega^(last) X)) = 0
             .chain(
-                self.sets
+                product_cosets
                     .iter()
                     .skip(1)
-                    .zip(self.sets.iter())
+                    .zip(product_cosets.iter())
                     .map(|(set, last_set)| {
-                        (poly::Ast::from(set.permutation_product_coset)
-                            - last_set
-                                .permutation_product_coset
-                                .with_rotation(last_rotation))
-                            * l0
+                        (poly::Ast::from(*set) - last_set.with_rotation(last_rotation)) * l0
                     })
                     .collect::<Vec<_>>(),
             )
@@ -266,16 +265,14 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Committed<C, Ev> {
             // - z_i(X) \prod_j (p(X) + \delta^j \beta X + \gamma)
             // )
             .chain(
-                self.sets
+                product_cosets
                     .into_iter()
                     .zip(p.columns.chunks(chunk_len))
                     .zip(permutation_cosets.chunks(chunk_len))
                     .enumerate()
                     .map(move |(chunk_index, ((set, columns), cosets))| {
-                        let mut left = poly::Ast::<_, C::Scalar, _>::from(
-                            set.permutation_product_coset
-                                .with_rotation(Rotation::next()),
-                        );
+                        let mut left =
+                            poly::Ast::<_, C::Scalar, _>::from(set.with_rotation(Rotation::next()));
                         for (values, permutation) in columns
                             .iter()
                             .map(|&column| match column.column_type() {
@@ -290,7 +287,7 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Committed<C, Ev> {
                                 + poly::Ast::ConstantTerm(*gamma);
                         }
 
-                        let mut right = poly::Ast::from(set.permutation_product_coset);
+                        let mut right = poly::Ast::from(set);
                         let mut current_delta = *beta
                             * &(C::Scalar::DELTA.pow_vartime([(chunk_index * chunk_len) as u64]));
                         for values in columns.iter().map(|&column| match column.column_type() {
@@ -316,8 +313,8 @@ impl<C: CurveAffine> super::ProvingKey<C> {
     pub(in crate::plonk) fn open(
         &self,
         x: ChallengeX<C>,
-    ) -> impl Iterator<Item = ProverQuery<'_, C>> + Clone {
-        self.polys.iter().map(move |poly| ProverQuery {
+    ) -> impl Iterator<Item = ColumnQuery<'_, C>> + Clone {
+        self.polys.iter().map(move |poly| ColumnQuery {
             point: *x,
             poly,
             blind: Blind::default(),
@@ -330,8 +327,8 @@ impl<C: CurveAffine> super::ProvingKey<C> {
         transcript: &mut T,
     ) -> Result<(), Error> {
         // Hash permutation evals
-        for eval in self.polys.iter().map(|poly| eval_polynomial(poly, *x)) {
-            transcript.write_scalar(eval)?;
+        for poly in &self.polys {
+            transcript.write_scalar(eval_polynomial(&poly.load()?, *x))?;
         }
 
         Ok(())
@@ -352,12 +349,11 @@ impl<C: CurveAffine> Constructed<C> {
             let mut sets = self.sets.iter();
 
             while let Some(set) = sets.next() {
-                let permutation_product_eval = eval_polynomial(&set.permutation_product_poly, *x);
+                let product_poly = set.permutation_product_poly.load()?;
+                let permutation_product_eval = eval_polynomial(&product_poly, *x);
 
-                let permutation_product_next_eval = eval_polynomial(
-                    &set.permutation_product_poly,
-                    domain.rotate_omega(*x, Rotation::next()),
-                );
+                let permutation_product_next_eval =
+                    eval_polynomial(&product_poly, domain.rotate_omega(*x, Rotation::next()));
 
                 // Hash permutation product evals
                 for eval in iter::empty()
@@ -372,7 +368,7 @@ impl<C: CurveAffine> Constructed<C> {
                 // first value of the next set's running product, chaining them together.
                 if sets.len() > 0 {
                     let permutation_product_last_eval = eval_polynomial(
-                        &set.permutation_product_poly,
+                        &product_poly,
                         domain.rotate_omega(*x, Rotation(-((blinding_factors + 1) as i32))),
                     );
 
@@ -390,7 +386,7 @@ impl<C: CurveAffine> Evaluated<C> {
         &'a self,
         pk: &'a plonk::ProvingKey<C>,
         x: ChallengeX<C>,
-    ) -> impl Iterator<Item = ProverQuery<'a, C>> + Clone {
+    ) -> impl Iterator<Item = ColumnQuery<'a, C>> + Clone {
         let blinding_factors = pk.vk.cs.blinding_factors();
         let x_next = pk.vk.domain.rotate_omega(*x, Rotation::next());
         let x_last = pk
@@ -402,12 +398,12 @@ impl<C: CurveAffine> Evaluated<C> {
             .chain(self.constructed.sets.iter().flat_map(move |set| {
                 iter::empty()
                     // Open permutation product commitments at x and \omega x
-                    .chain(Some(ProverQuery {
+                    .chain(Some(ColumnQuery {
                         point: *x,
                         poly: &set.permutation_product_poly,
                         blind: set.permutation_product_blind,
                     }))
-                    .chain(Some(ProverQuery {
+                    .chain(Some(ColumnQuery {
                         point: x_next,
                         poly: &set.permutation_product_poly,
                         blind: set.permutation_product_blind,
@@ -423,7 +419,7 @@ impl<C: CurveAffine> Evaluated<C> {
                     .rev()
                     .skip(1)
                     .flat_map(move |set| {
-                        Some(ProverQuery {
+                        Some(ColumnQuery {
                             point: x_last,
                             poly: &set.permutation_product_poly,
                             blind: set.permutation_product_blind,

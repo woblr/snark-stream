@@ -1,7 +1,7 @@
 use super::circuit::{Any, Column};
 use crate::{
     arithmetic::CurveAffine,
-    poly::{self, Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial},
+    poly::{self, Coeff, ExtendedLagrangeCoeff, LagrangeCoeff},
 };
 
 pub(crate) mod keygen;
@@ -78,7 +78,7 @@ pub(crate) struct VerifyingKey<C: CurveAffine> {
 /// The proving key for a single permutation argument.
 #[derive(Clone, Debug)]
 pub(crate) struct ProvingKey<C: CurveAffine> {
-    permutations: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-    polys: Vec<Polynomial<C::Scalar, Coeff>>,
+    permutations: Vec<poly::Column<'static, C::Scalar, LagrangeCoeff>>,
+    polys: Vec<poly::Column<'static, C::Scalar, Coeff>>,
     pub(super) cosets: Vec<poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>>,
 }

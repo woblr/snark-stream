@@ -9,7 +9,7 @@ use crate::arithmetic::{
 use crate::transcript::{EncodedChallenge, TranscriptWrite};
 
 use group::Curve;
-use std::io;
+use std::{borrow::Cow, io};
 
 /// Create a polynomial commitment opening proof for the polynomial defined
 /// by the coefficients `px`, the blinding factor `blind` used for the
@@ -92,9 +92,10 @@ pub fn create_proof<
         }
     }
 
-    // Initialize the vector `G'` from the URS. We'll be progressively collapsing
-    // this vector into smaller and smaller vectors until it is of length 1.
-    let mut g_prime = params.g.clone();
+    // The vector `G'`. We'll be progressively collapsing this vector into smaller and
+    // smaller vectors until it is of length 1. It starts as the URS, so copy no more than
+    // the half that is left after the first round.
+    let mut g_prime = Cow::Borrowed(&params.g[..]);
 
     // Perform the inner product argument, round by round.
     for j in 0..params.k {
@@ -133,8 +134,19 @@ pub fn create_proof<
         b.truncate(half);
 
         // Collapse `G'`
-        parallel_generator_collapse(&mut g_prime, u_j);
-        g_prime.truncate(half);
+        g_prime = Cow::Owned(match g_prime {
+            Cow::Borrowed(g) => {
+                let mut lo = g[..half].to_vec();
+                parallel_generator_collapse(&mut lo, &g[half..], u_j);
+                lo
+            }
+            Cow::Owned(mut g) => {
+                let (lo, hi) = g.split_at_mut(half);
+                parallel_generator_collapse(lo, hi, u_j);
+                g.truncate(half);
+                g
+            }
+        });
 
         // Update randomness (the synthetic blinding factor at the end)
         f += &(l_j_randomness * &u_j_inv);
@@ -151,10 +163,7 @@ pub fn create_proof<
     Ok(())
 }
 
-fn parallel_generator_collapse<C: CurveAffine>(g: &mut [C], challenge: C::Scalar) {
-    let len = g.len() / 2;
-    let (g_lo, g_hi) = g.split_at_mut(len);
-
+fn parallel_generator_collapse<C: CurveAffine>(g_lo: &mut [C], g_hi: &[C], challenge: C::Scalar) {
     parallelize(g_lo, |g_lo, start| {
         let g_hi = &g_hi[start..];
         let mut tmp = Vec::with_capacity(g_lo.len());

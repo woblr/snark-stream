@@ -218,22 +218,16 @@ where
         cs.constants.clone(),
     )?;
 
-    let mut fixed = batch_invert_assigned(assembly.fixed);
-    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
-    fixed.extend(
-        selector_polys
-            .into_iter()
-            .map(|poly| domain.lagrange_from_vec(poly)),
-    );
-
-    let permutation_vk = assembly
-        .permutation
-        .build_vk(params, &domain, &cs.permutation);
-
-    let fixed_commitments = fixed
-        .iter()
-        .map(|poly| params.commit_lagrange(poly, Blind::default()).to_affine())
+    let mut fixed_commitments: Vec<_> = batch_invert_assigned(assembly.fixed)
+        .map(|poly| params.commit_lagrange(&poly, Blind::default()).to_affine())
         .collect();
+    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
+    fixed_commitments.extend(selector_polys.into_iter().map(|poly| {
+        let poly = domain.lagrange_from_vec(poly);
+        params.commit_lagrange(&poly, Blind::default()).to_affine()
+    }));
+
+    let permutation_vk = assembly.permutation.build_vk(params, &domain);
 
     Ok(VerifyingKey::from_parts(
         domain,
@@ -256,9 +250,9 @@ where
     build_pk(params, vk, circuit, None)
 }
 
-/// snark-stream: [`keygen_pk`], but with the extended cosets, the bulk of the key, in
-/// scratch files in `scratch`. The prover then keeps its own cosets there too, and reads
-/// them a chunk at a time. The proofs are the same.
+/// snark-stream: [`keygen_pk`], but with every polynomial of the key in a scratch file in
+/// `scratch`. The prover then keeps its own there too, and computes the quotient one coset
+/// of the base domain at a time. The proofs are the same.
 pub fn keygen_pk_to_disk<C, ConcreteCircuit>(
     params: &Params<C>,
     vk: VerifyingKey<C>,
@@ -308,35 +302,31 @@ where
         cs.constants.clone(),
     )?;
 
-    let mut fixed = batch_invert_assigned(assembly.fixed);
+    let store = |poly| poly::Column::store(poly, scratch);
+    let mut fixed_values = batch_invert_assigned(assembly.fixed)
+        .map(store)
+        .collect::<Result<Vec<_>, _>>()?;
     let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
-    fixed.extend(
-        selector_polys
-            .into_iter()
-            .map(|poly| vk.domain.lagrange_from_vec(poly)),
-    );
+    for poly in selector_polys {
+        fixed_values.push(store(vk.domain.lagrange_from_vec(poly))?);
+    }
 
-    let fixed_polys: Vec<_> = fixed
-        .iter()
-        .map(|poly| vk.domain.lagrange_to_coeff(poly.clone()))
-        .collect();
+    let mut fixed_polys = vec![];
+    let mut fixed_cosets = vec![];
+    for values in &fixed_values {
+        let poly = vk.domain.lagrange_to_coeff(values.load()?.into_owned());
+        fixed_cosets.push(poly::Column::extend(&vk.domain, &poly, scratch)?);
+        fixed_polys.push(poly::Column::store(poly, scratch)?);
+    }
 
-    let fixed_cosets = fixed_polys
-        .iter()
-        .map(|poly| poly::Column::store(vk.domain.coeff_to_extended(poly.clone()), scratch))
-        .collect::<Result<_, _>>()?;
-
-    let permutation_pk =
-        assembly
-            .permutation
-            .build_pk(params, &vk.domain, &cs.permutation, scratch)?;
+    let permutation_pk = assembly.permutation.build_pk(&vk.domain, scratch)?;
 
     // Compute l_0(X)
     // TODO: this can be done more efficiently
     let mut l0 = vk.domain.empty_lagrange();
     l0[0] = C::Scalar::ONE;
     let l0 = vk.domain.lagrange_to_coeff(l0);
-    let l0 = poly::Column::store(vk.domain.coeff_to_extended(l0), scratch)?;
+    let l0 = poly::Column::extend(&vk.domain, &l0, scratch)?;
 
     // Compute l_blind(X) which evaluates to 1 for each blinding factor row
     // and 0 otherwise over the domain.
@@ -345,21 +335,21 @@ where
         *evaluation = C::Scalar::ONE;
     }
     let l_blind = vk.domain.lagrange_to_coeff(l_blind);
-    let l_blind = poly::Column::store(vk.domain.coeff_to_extended(l_blind), scratch)?;
+    let l_blind = poly::Column::extend(&vk.domain, &l_blind, scratch)?;
 
     // Compute l_last(X) which evaluates to 1 on the first inactive row (just
     // before the blinding factors) and 0 otherwise over the domain
     let mut l_last = vk.domain.empty_lagrange();
     l_last[params.n as usize - cs.blinding_factors() - 1] = C::Scalar::ONE;
     let l_last = vk.domain.lagrange_to_coeff(l_last);
-    let l_last = poly::Column::store(vk.domain.coeff_to_extended(l_last), scratch)?;
+    let l_last = poly::Column::extend(&vk.domain, &l_last, scratch)?;
 
     Ok(ProvingKey {
         vk,
         l0,
         l_blind,
         l_last,
-        fixed_values: fixed,
+        fixed_values,
         fixed_polys,
         fixed_cosets,
         permutation: permutation_pk,

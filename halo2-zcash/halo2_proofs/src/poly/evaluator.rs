@@ -131,25 +131,6 @@ impl<'a, E, F: Field, B: Basis> Evaluator<'a, E, F, B> {
         }
     }
 
-    /// The same context with every polynomial in a scratch file in `dir`.
-    pub(crate) fn spill(&self, dir: &std::path::Path) -> std::io::Result<Evaluator<'_, E, F, B>>
-    where
-        E: Copy,
-        F: WithSmallOrderMulGroup<3>,
-    {
-        Ok(Evaluator {
-            polys: self
-                .polys
-                .iter()
-                .map(|column| match column {
-                    Column::Resident(poly) => Column::spill(poly, dir),
-                    Column::Spilled { .. } => Ok(column.borrowed()),
-                })
-                .collect::<Result<_, _>>()?,
-            _context: self._context,
-        })
-    }
-
     /// Evaluates the given polynomial operation against this context.
     pub(crate) fn evaluate(
         &self,
@@ -163,6 +144,25 @@ impl<'a, E, F: Field, B: Basis> Evaluator<'a, E, F, B> {
     {
         // We're working in a single basis, so all polynomials are the same length.
         let poly_len = self.polys.first().unwrap().len();
+        let mut result = B::empty_poly(domain);
+        self.evaluate_into(ast, domain, poly_len, None, &mut result);
+        result
+    }
+
+    /// Evaluates the given polynomial operation, on one coset only if there is one given,
+    /// for a result of `poly_len` values.
+    fn evaluate_into(
+        &self,
+        ast: &Ast<E, F, B>,
+        domain: &EvaluationDomain<F>,
+        poly_len: usize,
+        coset: Option<usize>,
+        result: &mut [F],
+    ) where
+        E: Copy + Send + Sync,
+        F: WithSmallOrderMulGroup<3>,
+        B: BasisOps,
+    {
         let (mut chunk_size, _num_chunks) = get_chunk_params(poly_len);
         if self.polys.iter().any(Column::is_spilled) {
             // Each thread holds a few chunks at once, which should not add up to more
@@ -173,6 +173,7 @@ impl<'a, E, F: Field, B: Basis> Evaluator<'a, E, F, B> {
         struct AstContext<'a, F: Field, B: Basis> {
             domain: &'a EvaluationDomain<F>,
             poly_len: usize,
+            coset: Option<usize>,
             chunk_size: usize,
             chunk_index: usize,
             polys: &'a [Column<'a, F, B>],
@@ -185,6 +186,7 @@ impl<'a, E, F: Field, B: Basis> Evaluator<'a, E, F, B> {
             match ast {
                 Ast::Poly(leaf) => B::get_chunk_of_rotated(
                     ctx.domain,
+                    ctx.coset,
                     ctx.chunk_size,
                     ctx.chunk_index,
                     &ctx.polys[leaf.index],
@@ -226,6 +228,7 @@ impl<'a, E, F: Field, B: Basis> Evaluator<'a, E, F, B> {
                 ),
                 Ast::LinearTerm(scalar) => B::linear_term(
                     ctx.domain,
+                    ctx.coset,
                     ctx.poly_len,
                     ctx.chunk_size,
                     ctx.chunk_index,
@@ -239,13 +242,13 @@ impl<'a, E, F: Field, B: Basis> Evaluator<'a, E, F, B> {
 
         // Apply `ast` to each chunk in parallel, writing the result into an output
         // polynomial.
-        let mut result = B::empty_poly(domain);
         multicore::scope(|scope| {
             for (chunk_index, out) in result.chunks_mut(chunk_size).enumerate() {
                 scope.spawn(move |_| {
                     let ctx = AstContext {
                         domain,
                         poly_len,
+                        coset,
                         chunk_size,
                         chunk_index,
                         polys: &self.polys,
@@ -254,7 +257,45 @@ impl<'a, E, F: Field, B: Basis> Evaluator<'a, E, F, B> {
                 });
             }
         });
+    }
+}
+
+impl<'a, E: Copy + Send + Sync, F: WithSmallOrderMulGroup<3>>
+    Evaluator<'a, E, F, ExtendedLagrangeCoeff>
+{
+    /// Evaluates the given polynomial operation on one coset of the base domain.
+    pub(crate) fn evaluate_on_coset(
+        &self,
+        ast: &Ast<E, F, ExtendedLagrangeCoeff>,
+        domain: &EvaluationDomain<F>,
+        coset: usize,
+    ) -> Vec<F> {
+        let mut result = vec![F::ZERO; domain.extended_len() / domain.extension_factor()];
+        let len = result.len();
+        self.evaluate_into(ast, domain, len, Some(coset), &mut result);
         result
+    }
+
+    /// The same context with every polynomial in a scratch file in `dir`.
+    pub(crate) fn spill(
+        &self,
+        domain: &EvaluationDomain<F>,
+        dir: &std::path::Path,
+    ) -> std::io::Result<Evaluator<'_, E, F, ExtendedLagrangeCoeff>> {
+        Ok(Evaluator {
+            polys: self
+                .polys
+                .iter()
+                .map(|column| match column {
+                    Column::Resident(poly) => Column::spill(domain, poly, dir),
+                    Column::Spilled { file, len } => Ok(Column::Spilled {
+                        file: file.clone(),
+                        len: *len,
+                    }),
+                })
+                .collect::<Result<_, _>>()?,
+            _context: self._context,
+        })
     }
 }
 
@@ -482,6 +523,7 @@ pub(crate) trait BasisOps: Basis {
     ) -> Vec<F>;
     fn linear_term<F: WithSmallOrderMulGroup<3>>(
         domain: &EvaluationDomain<F>,
+        coset: Option<usize>,
         poly_len: usize,
         chunk_size: usize,
         chunk_index: usize,
@@ -489,6 +531,7 @@ pub(crate) trait BasisOps: Basis {
     ) -> Vec<F>;
     fn get_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
         domain: &EvaluationDomain<F>,
+        coset: Option<usize>,
         chunk_size: usize,
         chunk_index: usize,
         poly: &Column<'_, F, Self>,
@@ -496,19 +539,19 @@ pub(crate) trait BasisOps: Basis {
     ) -> Vec<F>;
 }
 
-/// The chunk with index `chunk_index` of the polynomial in `file`, rotated left by
-/// `rotation` places.
+/// The chunk with index `chunk_index` of the values that `file` has at `range`, rotated
+/// left by `rotation` places.
 fn read_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
     file: &std::fs::File,
-    len: usize,
-    rotation: i64,
+    range: std::ops::Range<usize>,
+    rotation: Rotation,
     chunk_size: usize,
     chunk_index: usize,
 ) -> Vec<F> {
     let start = chunk_size * chunk_index;
-    let rotation = rotation.rem_euclid(len as i64) as usize;
-    let count = cmp::min(chunk_size, len - start);
-    read_window(file, len, start + rotation, count).expect("cannot read back a scratch file")
+    let count = cmp::min(chunk_size, range.len() - start);
+    let rotation = i64::from(rotation.0).rem_euclid(range.len() as i64) as usize;
+    read_window(file, range, start + rotation, count).expect("cannot read back a scratch file")
 }
 
 impl BasisOps for Coeff {
@@ -533,6 +576,7 @@ impl BasisOps for Coeff {
 
     fn linear_term<F: WithSmallOrderMulGroup<3>>(
         _: &EvaluationDomain<F>,
+        _: Option<usize>,
         poly_len: usize,
         chunk_size: usize,
         chunk_index: usize,
@@ -555,6 +599,7 @@ impl BasisOps for Coeff {
 
     fn get_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
         _: &EvaluationDomain<F>,
+        _: Option<usize>,
         _: usize,
         _: usize,
         _: &Column<'_, F, Self>,
@@ -582,6 +627,7 @@ impl BasisOps for LagrangeCoeff {
 
     fn linear_term<F: WithSmallOrderMulGroup<3>>(
         domain: &EvaluationDomain<F>,
+        _: Option<usize>,
         poly_len: usize,
         chunk_size: usize,
         chunk_index: usize,
@@ -601,6 +647,7 @@ impl BasisOps for LagrangeCoeff {
 
     fn get_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
         _: &EvaluationDomain<F>,
+        _: Option<usize>,
         chunk_size: usize,
         chunk_index: usize,
         poly: &Column<'_, F, Self>,
@@ -609,7 +656,7 @@ impl BasisOps for LagrangeCoeff {
         match poly {
             Column::Resident(poly) => poly.get_chunk_of_rotated(rotation, chunk_size, chunk_index),
             Column::Spilled { file, len } => {
-                read_chunk_of_rotated(file, *len, rotation.0.into(), chunk_size, chunk_index)
+                read_chunk_of_rotated(file, 0..*len, rotation, chunk_size, chunk_index)
             }
         }
     }
@@ -633,17 +680,21 @@ impl BasisOps for ExtendedLagrangeCoeff {
 
     fn linear_term<F: WithSmallOrderMulGroup<3>>(
         domain: &EvaluationDomain<F>,
+        coset: Option<usize>,
         poly_len: usize,
         chunk_size: usize,
         chunk_index: usize,
         scalar: F,
     ) -> Vec<F> {
         // Take every power of the extended omega within the chunk, and multiply by scalar.
-        let omega = domain.get_extended_omega();
+        let (omega, shift) = match coset {
+            None => (domain.get_extended_omega(), F::ZETA),
+            Some(coset) => (domain.get_omega(), domain.coset_shift(coset)),
+        };
         let start = chunk_size * chunk_index;
         (0..cmp::min(chunk_size, poly_len - start))
             .scan(
-                omega.pow_vartime([start as u64]) * F::ZETA * scalar,
+                omega.pow_vartime([start as u64]) * shift * scalar,
                 |acc, _| {
                     let ret = *acc;
                     *acc *= omega;
@@ -655,19 +706,22 @@ impl BasisOps for ExtendedLagrangeCoeff {
 
     fn get_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
         domain: &EvaluationDomain<F>,
+        coset: Option<usize>,
         chunk_size: usize,
         chunk_index: usize,
         poly: &Column<'_, F, Self>,
         rotation: Rotation,
     ) -> Vec<F> {
-        match poly {
-            Column::Resident(poly) => {
+        match (poly, coset) {
+            (Column::Resident(poly), None) => {
                 domain.get_chunk_of_rotated_extended(poly, rotation, chunk_size, chunk_index)
             }
-            Column::Spilled { file, len } => {
-                let rotation = i64::from(rotation.0) * domain.extension_factor() as i64;
-                read_chunk_of_rotated(file, *len, rotation, chunk_size, chunk_index)
+            (Column::Spilled { file, len }, Some(coset)) => {
+                let n = len / domain.quotient_cosets();
+                let range = coset * n..(coset + 1) * n;
+                read_chunk_of_rotated(file, range, rotation, chunk_size, chunk_index)
             }
+            _ => unreachable!("only what is on disk is evaluated one coset at a time"),
         }
     }
 }

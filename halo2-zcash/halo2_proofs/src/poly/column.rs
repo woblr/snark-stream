@@ -3,13 +3,15 @@
 use std::borrow::Cow;
 use std::fs::File;
 use std::io;
+use std::marker::PhantomData;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use group::ff::PrimeField;
+use group::ff::{PrimeField, WithSmallOrderMulGroup};
 
-use super::{Basis, Polynomial};
+use super::{Basis, Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial};
 
 /// Values converted per read or write, so that moving a polynomial does not hold a second
 /// full copy of it as bytes.
@@ -60,45 +62,125 @@ impl<F: Clone, B: Clone> Column<'_, F, B> {
 }
 
 impl<F: PrimeField, B: Basis> Column<'_, F, B> {
-    /// Keep `poly` in a scratch file in `dir`, or in RAM if there is no `dir`.
-    pub(crate) fn store(poly: Polynomial<F, B>, dir: Option<&Path>) -> io::Result<Self> {
-        match dir {
-            Some(dir) => Self::spill(&poly, dir),
-            None => Ok(poly.into()),
+    /// The whole polynomial, read back if it is on disk.
+    pub(crate) fn load(&self) -> io::Result<Cow<'_, Polynomial<F, B>>> {
+        match self {
+            Column::Resident(poly) => Ok(Cow::Borrowed(poly)),
+            Column::Spilled { file, len } => Ok(Cow::Owned(Polynomial {
+                values: read_window(file, 0..*len, 0, *len)?,
+                _marker: PhantomData,
+            })),
         }
     }
 
-    pub(crate) fn spill(poly: &Polynomial<F, B>, dir: &Path) -> io::Result<Self> {
+    /// `count` values from index `start` on.
+    pub(crate) fn window(&self, start: usize, count: usize) -> io::Result<Vec<F>> {
+        match self {
+            Column::Resident(poly) => Ok(poly[start..][..count].to_vec()),
+            Column::Spilled { file, len } => read_window(file, 0..*len, start, count),
+        }
+    }
+}
+
+impl<F: PrimeField, B: Basis> Column<'static, F, B> {
+    /// Keep `poly` in a scratch file in `dir`, or in RAM if there is no `dir`.
+    pub(crate) fn store(poly: Polynomial<F, B>, dir: Option<&Path>) -> io::Result<Self> {
+        match dir {
+            Some(dir) => {
+                let mut writer = ColumnWriter::new(dir)?;
+                writer.append(&poly)?;
+                Ok(writer.finish())
+            }
+            None => Ok(poly.into()),
+        }
+    }
+}
+
+impl<F: WithSmallOrderMulGroup<3>> Column<'static, F, ExtendedLagrangeCoeff> {
+    /// The evaluations of `poly` over the extended domain. On disk they are kept one
+    /// coset of the base domain after the other, and only for as many cosets as determine
+    /// the quotient; this never takes more memory than twice `poly`.
+    pub(crate) fn extend(
+        domain: &EvaluationDomain<F>,
+        poly: &Polynomial<F, Coeff>,
+        dir: Option<&Path>,
+    ) -> io::Result<Self> {
+        let dir = match dir {
+            Some(dir) => dir,
+            None => return Ok(domain.coeff_to_extended(poly.clone()).into()),
+        };
+        let mut writer = ColumnWriter::new(dir)?;
+        for coset in 0..domain.quotient_cosets() {
+            writer.append(&domain.coeff_to_coset(poly.to_vec(), coset))?;
+        }
+        Ok(writer.finish())
+    }
+
+    /// The cosets of a polynomial that is in RAM, as [`Column::extend`] keeps them.
+    pub(crate) fn spill(
+        domain: &EvaluationDomain<F>,
+        poly: &Polynomial<F, ExtendedLagrangeCoeff>,
+        dir: &Path,
+    ) -> io::Result<Self> {
+        let mut writer = ColumnWriter::new(dir)?;
+        for coset in 0..domain.quotient_cosets() {
+            let values = poly.iter().skip(coset).step_by(domain.extension_factor());
+            writer.append(&values.copied().collect::<Vec<_>>())?;
+        }
+        Ok(writer.finish())
+    }
+}
+
+/// Writes a polynomial to a new scratch file, front to back.
+pub(crate) struct ColumnWriter {
+    file: File,
+    len: usize,
+}
+
+impl ColumnWriter {
+    pub(crate) fn new(dir: &Path) -> io::Result<Self> {
         let file = scratch_file(dir)?;
+        Ok(ColumnWriter { file, len: 0 })
+    }
+
+    pub(crate) fn append<F: PrimeField>(&mut self, values: &[F]) -> io::Result<()> {
         let width = F::Repr::default().as_ref().len();
-        let mut buf = vec![0u8; poly.len().min(CHUNK) * width];
-        for (n, values) in poly.chunks(CHUNK).enumerate() {
+        let mut buf = vec![0u8; values.len().min(CHUNK) * width];
+        for values in values.chunks(CHUNK) {
             let bytes = &mut buf[..values.len() * width];
             for (value, record) in values.iter().zip(bytes.chunks_exact_mut(width)) {
                 record.copy_from_slice(value.to_repr().as_ref());
             }
-            write_back_at(&file, bytes, (n * CHUNK * width) as u64)?;
+            write_back_at(&self.file, bytes, (self.len * width) as u64)?;
+            self.len += values.len();
         }
-        Ok(Column::Spilled {
-            file: Arc::new(file),
-            len: poly.len(),
-        })
+        Ok(())
+    }
+
+    pub(crate) fn finish<F: PrimeField, B: Basis>(self) -> Column<'static, F, B> {
+        Column::Spilled {
+            file: Arc::new(self.file),
+            len: self.len,
+        }
     }
 }
 
-/// `count` of the `len` values in `file` from index `start` on, wrapping around at the end.
+/// `count` of the values that `file` has at `range`, from index `start` within it on,
+/// wrapping around at the end.
 pub(crate) fn read_window<F: PrimeField>(
     file: &File,
-    len: usize,
+    range: Range<usize>,
     start: usize,
     count: usize,
 ) -> io::Result<Vec<F>> {
+    let len = range.len();
     let mut out = Vec::with_capacity(count);
-    let mut cur = start % len;
+    let mut cur = start;
     while out.len() < count {
+        cur %= len;
         let run = (count - out.len()).min(len - cur);
-        read_into(file, cur, run, &mut out)?;
-        cur = (cur + run) % len;
+        read_into(file, range.start + cur, run, &mut out)?;
+        cur += run;
     }
     Ok(out)
 }
@@ -210,7 +292,7 @@ mod tests {
             *value = pallas::Base::random(OsRng);
         }
         let len = poly.len();
-        let file = match Column::spill(&poly, &std::env::temp_dir()).unwrap() {
+        let file = match Column::store(poly.clone(), Some(&std::env::temp_dir())).unwrap() {
             Column::Spilled { file, .. } => file,
             Column::Resident(_) => unreachable!(),
         };
@@ -222,7 +304,7 @@ mod tests {
             (len + 1, len),
         ] {
             let expected: Vec<_> = (0..count).map(|i| poly[(start + i) % len]).collect();
-            let window: Vec<pallas::Base> = read_window(&file, len, start, count).unwrap();
+            let window: Vec<pallas::Base> = read_window(&file, 0..len, start, count).unwrap();
             assert_eq!(window, expected);
         }
     }

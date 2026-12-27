@@ -20,8 +20,8 @@ on:
         description: log2 of the zcash/halo2 circuit size
         default: "18"
       zcash_budget:
-        description: Memory limit for the zcash/halo2 proof with its cosets on disk
-        default: 384M
+        description: Memory limit for the zcash/halo2 proof with its polynomials on disk
+        default: 160M
       record:
         description: Record the README's GIFs instead
         type: boolean
@@ -83,7 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked -p halo2_proofs --example out-of-core
-      - name: Prove with the cosets in RAM, on disk, and on disk under a limit
+      - name: Prove with the polynomials in RAM, on disk, and on disk under a limit
         run: |
           set -euo pipefail
           bin=target/release/examples/out-of-core

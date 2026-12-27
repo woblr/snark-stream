@@ -15,6 +15,7 @@ mod prover;
 mod verifier;
 
 pub use prover::create_proof;
+pub(crate) use prover::open;
 pub use verifier::verify_proof;
 
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +48,14 @@ pub struct ProverQuery<'a, C: CurveAffine> {
     pub poly: &'a Polynomial<C::Scalar, Coeff>,
     /// blinding factor of polynomial
     pub blind: commitment::Blind<C::Scalar>,
+}
+
+/// snark-stream: a [`ProverQuery`] of a polynomial that may be on disk.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnQuery<'a, C: CurveAffine> {
+    pub(crate) point: C::Scalar,
+    pub(crate) poly: &'a Column<'static, C::Scalar, Coeff>,
+    pub(crate) blind: commitment::Blind<C::Scalar>,
 }
 
 /// A polynomial query at a point
@@ -86,7 +95,7 @@ impl<'r, 'params: 'r, C: CurveAffine> VerifierQuery<'r, 'params, C> {
 
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Copy, Clone, Debug)]
-enum CommitmentReference<'r, 'params: 'r, C: CurveAffine> {
+pub(crate) enum CommitmentReference<'r, 'params: 'r, C: CurveAffine> {
     Commitment(&'r C),
     MSM(&'r commitment::MSM<'params, C>),
 }
@@ -133,7 +142,7 @@ impl<F, T: PartialEq> CommitmentData<F, T> {
     }
 }
 
-trait Query<F>: Sized {
+pub(crate) trait Query<F>: Sized {
     type Commitment: Eq + Hash + Copy;
     type Eval: Clone + Default;
 

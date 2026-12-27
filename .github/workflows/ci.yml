@@ -120,13 +120,13 @@ jobs:
         with:
           workspaces: halo2-zcash
       - run: SS_CHECK_OOC=1 cargo test --release --locked -p halo2_proofs
-      - name: With the cosets on disk the proof is the same and takes less memory
+      - name: With the polynomials on disk the proof is the same and takes less memory
         run: |
           set -euo pipefail
           cargo build --release --locked -p halo2_proofs --example out-of-core
           bin=$PWD/target/release/examples/out-of-core
           dir=$(mktemp -d -p /var/tmp)
-          limit=96M
+          limit=48M
           $bin params 16 params
           capped() { sudo systemd-run --scope -q -p MemoryMax=$limit -p MemorySwapMax=0 -- "$@"; }
           rc=0; capped "$bin" ram 16 params || rc=$?

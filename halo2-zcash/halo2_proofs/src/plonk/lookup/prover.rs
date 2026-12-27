@@ -8,7 +8,7 @@ use crate::{
     poly::{
         self,
         commitment::{Blind, Params},
-        multiopen::ProverQuery,
+        multiopen::ColumnQuery,
         Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation,
     },
     transcript::{EncodedChallenge, TranscriptWrite},
@@ -27,16 +27,16 @@ use std::{
 
 #[derive(Debug)]
 pub(in crate::plonk) struct Permuted<C: CurveAffine, Ev> {
-    compressed_input_expression: Polynomial<C::Scalar, LagrangeCoeff>,
-    permuted_input_expression: Polynomial<C::Scalar, LagrangeCoeff>,
+    compressed_input_expression: poly::Column<'static, C::Scalar, LagrangeCoeff>,
+    permuted_input_expression: poly::Column<'static, C::Scalar, LagrangeCoeff>,
     compressed_input_coset: poly::Ast<Ev, C::Scalar, ExtendedLagrangeCoeff>,
-    permuted_input_poly: Polynomial<C::Scalar, Coeff>,
+    permuted_input_poly: poly::Column<'static, C::Scalar, Coeff>,
     permuted_input_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
     permuted_input_blind: Blind<C::Scalar>,
-    compressed_table_expression: Polynomial<C::Scalar, LagrangeCoeff>,
+    compressed_table_expression: poly::Column<'static, C::Scalar, LagrangeCoeff>,
     compressed_table_coset: poly::Ast<Ev, C::Scalar, ExtendedLagrangeCoeff>,
-    permuted_table_expression: Polynomial<C::Scalar, LagrangeCoeff>,
-    permuted_table_poly: Polynomial<C::Scalar, Coeff>,
+    permuted_table_expression: poly::Column<'static, C::Scalar, LagrangeCoeff>,
+    permuted_table_poly: poly::Column<'static, C::Scalar, Coeff>,
     permuted_table_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
     permuted_table_blind: Blind<C::Scalar>,
 }
@@ -44,17 +44,17 @@ pub(in crate::plonk) struct Permuted<C: CurveAffine, Ev> {
 #[derive(Debug)]
 pub(in crate::plonk) struct Committed<C: CurveAffine, Ev> {
     permuted: Permuted<C, Ev>,
-    product_poly: Polynomial<C::Scalar, Coeff>,
+    product_poly: poly::Column<'static, C::Scalar, Coeff>,
     product_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
     product_blind: Blind<C::Scalar>,
 }
 
 pub(in crate::plonk) struct Constructed<C: CurveAffine> {
-    permuted_input_poly: Polynomial<C::Scalar, Coeff>,
+    permuted_input_poly: poly::Column<'static, C::Scalar, Coeff>,
     permuted_input_blind: Blind<C::Scalar>,
-    permuted_table_poly: Polynomial<C::Scalar, Coeff>,
+    permuted_table_poly: poly::Column<'static, C::Scalar, Coeff>,
     permuted_table_blind: Blind<C::Scalar>,
-    product_poly: Polynomial<C::Scalar, Coeff>,
+    product_poly: poly::Column<'static, C::Scalar, Coeff>,
     product_blind: Blind<C::Scalar>,
 }
 
@@ -222,22 +222,20 @@ impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
         // Hash permuted table commitment
         transcript.write_point(permuted_table_commitment)?;
 
-        let permuted_input_coset = coset_evaluator
-            .register_poly(pk.store(pk.vk.domain.coeff_to_extended(permuted_input_poly.clone()))?);
-        let permuted_table_coset = coset_evaluator
-            .register_poly(pk.store(pk.vk.domain.coeff_to_extended(permuted_table_poly.clone()))?);
+        let permuted_input_coset = coset_evaluator.register_poly(pk.extend(&permuted_input_poly)?);
+        let permuted_table_coset = coset_evaluator.register_poly(pk.extend(&permuted_table_poly)?);
 
         Ok(Permuted {
-            compressed_input_expression,
+            compressed_input_expression: pk.store(compressed_input_expression)?,
             compressed_input_coset,
-            permuted_input_expression,
-            permuted_input_poly,
+            permuted_input_expression: pk.store(permuted_input_expression)?,
+            permuted_input_poly: pk.store(permuted_input_poly)?,
             permuted_input_coset,
             permuted_input_blind,
-            compressed_table_expression,
+            compressed_table_expression: pk.store(compressed_table_expression)?,
             compressed_table_coset,
-            permuted_table_expression,
-            permuted_table_poly,
+            permuted_table_expression: pk.store(permuted_table_expression)?,
+            permuted_table_poly: pk.store(permuted_table_poly)?,
             permuted_table_coset,
             permuted_table_blind,
         })
@@ -277,17 +275,22 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
         // s_j(X) is the jth table expression in this lookup,
         // s'(X) is the compression of the permuted table expressions,
         // and i is the ith row of the expression.
+        let permuted_input_expression = self.permuted_input_expression.load()?;
+        let permuted_table_expression = self.permuted_table_expression.load()?;
         let mut lookup_product = vec![C::Scalar::ZERO; params.n as usize];
         // Denominator uses the permuted input expression and permuted table expression
         parallelize(&mut lookup_product, |lookup_product, start| {
             for ((lookup_product, permuted_input_value), permuted_table_value) in lookup_product
                 .iter_mut()
-                .zip(self.permuted_input_expression[start..].iter())
-                .zip(self.permuted_table_expression[start..].iter())
+                .zip(permuted_input_expression[start..].iter())
+                .zip(permuted_table_expression[start..].iter())
             {
                 *lookup_product = (*beta + permuted_input_value) * &(*gamma + permuted_table_value);
             }
         });
+
+        #[cfg(not(feature = "sanity-checks"))]
+        drop((permuted_input_expression, permuted_table_expression));
 
         // Batch invert to obtain the denominators for the lookup product
         // polynomials
@@ -296,16 +299,21 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
         // Finish the computation of the entire fraction by computing the numerators
         // (\theta^{m-1} a_0(\omega^i) + \theta^{m-2} a_1(\omega^i) + ... + \theta a_{m-2}(\omega^i) + a_{m-1}(\omega^i) + \beta)
         // * (\theta^{m-1} s_0(\omega^i) + \theta^{m-2} s_1(\omega^i) + ... + \theta s_{m-2}(\omega^i) + s_{m-1}(\omega^i) + \gamma)
+        let compressed_input_expression = self.compressed_input_expression.load()?;
+        let compressed_table_expression = self.compressed_table_expression.load()?;
         parallelize(&mut lookup_product, |product, start| {
             for ((product, &input_term), &table_term) in product
                 .iter_mut()
-                .zip(self.compressed_input_expression[start..].iter())
-                .zip(self.compressed_table_expression[start..].iter())
+                .zip(compressed_input_expression[start..].iter())
+                .zip(compressed_table_expression[start..].iter())
             {
                 *product *= &(input_term + &*beta);
                 *product *= &(table_term + &*gamma);
             }
         });
+
+        #[cfg(not(feature = "sanity-checks"))]
+        drop((compressed_input_expression, compressed_table_expression));
 
         // The product vector is a vector of products of fractions of the form
         //
@@ -351,17 +359,17 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
             // - z(X) (\theta^{m-1} a_0(X) + ... + a_{m-1}(X) + \beta) (\theta^{m-1} s_0(X) + ... + s_{m-1}(X) + \gamma)
             for i in 0..u {
                 let mut left = z[i + 1];
-                let permuted_input_value = &self.permuted_input_expression[i];
+                let permuted_input_value = &permuted_input_expression[i];
 
-                let permuted_table_value = &self.permuted_table_expression[i];
+                let permuted_table_value = &permuted_table_expression[i];
 
                 left *= &(*beta + permuted_input_value);
                 left *= &(*gamma + permuted_table_value);
 
                 let mut right = z[i];
-                let mut input_term = self.compressed_input_expression[i];
+                let mut input_term = compressed_input_expression[i];
 
-                let mut table_term = self.compressed_table_expression[i];
+                let mut table_term = compressed_table_expression[i];
 
                 input_term += &(*beta);
                 table_term += &(*gamma);
@@ -379,15 +387,15 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
         let product_blind = Blind(C::Scalar::random(rng));
         let product_commitment = params.commit_lagrange(&z, product_blind).to_affine();
         let z = pk.vk.domain.lagrange_to_coeff(z);
-        let product_coset =
-            evaluator.register_poly(pk.store(pk.vk.domain.coeff_to_extended(z.clone()))?);
+        let product_coset = evaluator.register_poly(pk.extend(&z)?);
+        let product_poly = pk.store(z)?;
 
         // Hash product commitment
         transcript.write_point(product_commitment)?;
 
         Ok(Committed::<C, _> {
             permuted: self,
-            product_poly: z,
+            product_poly,
             product_coset,
             product_blind,
         })
@@ -490,11 +498,15 @@ impl<C: CurveAffine> Constructed<C> {
         let x_inv = domain.rotate_omega(*x, Rotation::prev());
         let x_next = domain.rotate_omega(*x, Rotation::next());
 
-        let product_eval = eval_polynomial(&self.product_poly, *x);
-        let product_next_eval = eval_polynomial(&self.product_poly, x_next);
-        let permuted_input_eval = eval_polynomial(&self.permuted_input_poly, *x);
-        let permuted_input_inv_eval = eval_polynomial(&self.permuted_input_poly, x_inv);
-        let permuted_table_eval = eval_polynomial(&self.permuted_table_poly, *x);
+        let product_poly = self.product_poly.load()?;
+        let product_eval = eval_polynomial(&product_poly, *x);
+        let product_next_eval = eval_polynomial(&product_poly, x_next);
+        drop(product_poly);
+        let permuted_input_poly = self.permuted_input_poly.load()?;
+        let permuted_input_eval = eval_polynomial(&permuted_input_poly, *x);
+        let permuted_input_inv_eval = eval_polynomial(&permuted_input_poly, x_inv);
+        drop(permuted_input_poly);
+        let permuted_table_eval = eval_polynomial(&self.permuted_table_poly.load()?, *x);
 
         // Hash each advice evaluation
         for eval in iter::empty()
@@ -516,37 +528,37 @@ impl<C: CurveAffine> Evaluated<C> {
         &'a self,
         pk: &'a ProvingKey<C>,
         x: ChallengeX<C>,
-    ) -> impl Iterator<Item = ProverQuery<'a, C>> + Clone {
+    ) -> impl Iterator<Item = ColumnQuery<'a, C>> + Clone {
         let x_inv = pk.vk.domain.rotate_omega(*x, Rotation::prev());
         let x_next = pk.vk.domain.rotate_omega(*x, Rotation::next());
 
         iter::empty()
             // Open lookup product commitments at x
-            .chain(Some(ProverQuery {
+            .chain(Some(ColumnQuery {
                 point: *x,
                 poly: &self.constructed.product_poly,
                 blind: self.constructed.product_blind,
             }))
             // Open lookup input commitments at x
-            .chain(Some(ProverQuery {
+            .chain(Some(ColumnQuery {
                 point: *x,
                 poly: &self.constructed.permuted_input_poly,
                 blind: self.constructed.permuted_input_blind,
             }))
             // Open lookup table commitments at x
-            .chain(Some(ProverQuery {
+            .chain(Some(ColumnQuery {
                 point: *x,
                 poly: &self.constructed.permuted_table_poly,
                 blind: self.constructed.permuted_table_blind,
             }))
             // Open lookup input commitments at x_inv
-            .chain(Some(ProverQuery {
+            .chain(Some(ColumnQuery {
                 point: x_inv,
                 poly: &self.constructed.permuted_input_poly,
                 blind: self.constructed.permuted_input_blind,
             }))
             // Open lookup product commitments at x_next
-            .chain(Some(ProverQuery {
+            .chain(Some(ColumnQuery {
                 point: x_next,
                 poly: &self.constructed.product_poly,
                 blind: self.constructed.product_blind,

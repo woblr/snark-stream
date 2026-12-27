@@ -134,12 +134,11 @@ pub struct ProvingKey<C: CurveAffine> {
     l0: poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>,
     l_blind: poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>,
     l_last: poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>,
-    fixed_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-    fixed_polys: Vec<Polynomial<C::Scalar, Coeff>>,
+    fixed_values: Vec<poly::Column<'static, C::Scalar, LagrangeCoeff>>,
+    fixed_polys: Vec<poly::Column<'static, C::Scalar, Coeff>>,
     fixed_cosets: Vec<poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>>,
     permutation: permutation::ProvingKey<C>,
-    /// snark-stream: where the extended cosets are kept, the prover's included, if not in
-    /// RAM.
+    /// snark-stream: where the polynomials are kept, the prover's included, if not in RAM.
     scratch: Option<std::path::PathBuf>,
 }
 
@@ -149,12 +148,20 @@ impl<C: CurveAffine> ProvingKey<C> {
         &self.vk
     }
 
-    /// Keep one of the prover's cosets where those of this key are.
-    fn store(
+    /// Keep one of the prover's polynomials where those of this key are.
+    fn store<B: poly::Basis + 'static>(
         &self,
-        coset: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+        poly: Polynomial<C::Scalar, B>,
+    ) -> io::Result<poly::Column<'static, C::Scalar, B>> {
+        poly::Column::store(poly, self.scratch.as_deref())
+    }
+
+    /// The evaluations of `poly` over the extended domain, kept in the same place.
+    fn extend(
+        &self,
+        poly: &Polynomial<C::Scalar, Coeff>,
     ) -> io::Result<poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>> {
-        poly::Column::store(coset, self.scratch.as_deref())
+        poly::Column::extend(&self.vk.domain, poly, self.scratch.as_deref())
     }
 }
 

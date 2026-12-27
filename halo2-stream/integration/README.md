@@ -198,14 +198,22 @@ wall is `Evaluator.polys`: every coset resident at once.
 
 That engine is *already* chunked, so reading from disk maps onto it directly. An
 evaluator now registers `poly::Column`s (`poly/column.rs`), each either in RAM, borrowed
-where possible, or in a scratch file; for the latter a leaf reads the window that
-`get_chunk_of_rotated_extended` would have copied. Chunks are then at most `2^13` rows, as
+where possible, or in a scratch file. Chunks of the latter are at most `2^13` rows, as
 every thread holds several.
 
-`keygen_pk_to_disk(params, vk, circuit, dir)` is `keygen_pk` with each extended coset
-written out before the next is computed. With such a key `create_proof` stores its own
-cosets in `dir` as well. Still in RAM: the generators, every polynomial at its `2^k` size,
-and the quotient itself over the extended domain.
+`keygen_pk_to_disk(params, vk, circuit, dir)` is `keygen_pk` with every polynomial written
+out before the next is computed. With such a key `create_proof` stores its own in `dir` as
+well, and the extended domain is only ever handled one coset of the base domain at a time:
+
+- A polynomial's evaluations are stored coset after coset, each from an FFT of size `2^k`.
+  A rotation then stays within its coset. For constraints of degree `d` there are `d - 1`
+  cosets, even where the extended domain is larger because it has to be a power of two.
+- On coset `i`, `X^n` is a constant `c_i`. So dividing by `X^n - 1` is a multiplication,
+  and an inverse FFT of size `2^k` gives `r_i = sum_j c_i^j h_j` for the pieces `h_j` of
+  the quotient. Inverting that small Vandermonde matrix gives the pieces, a chunk at a time.
+
+Openings go through the same `Column`s, and commitments no longer copy the generators.
+Still in RAM: the generators, and the witness while the circuit is synthesized.
 
 Two checks that nothing changes: `plonk_api` proves its circuit (custom gates, copy
 constraints, lookup) with both kinds of key and compares the bytes, and with
@@ -218,7 +226,7 @@ apply: `halo2-zcash-quotient-ooc.patch` is the exact diff against upstream, for 
 ```sh
 cd halo2-zcash             # from the repo root
 SS_CHECK_OOC=1 cargo test -p halo2_proofs --release -- --nocapture
-#   -> "SS_CHECK_OOC: out-of-core quotient == in-core, N extended values"  (every proof)
+#   -> "SS_CHECK_OOC: out-of-core quotient == in-core, N coefficients"  (every proof)
 cargo build --release -p halo2_proofs --example out-of-core
 target/release/examples/out-of-core params 18 /var/tmp/params   # minutes, but only once
 target/release/examples/out-of-core ram    18 /var/tmp/params

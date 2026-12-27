@@ -17,7 +17,7 @@ mod domain;
 mod evaluator;
 pub mod multiopen;
 
-pub(crate) use column::Column;
+pub(crate) use column::{Column, ColumnWriter};
 pub use domain::*;
 pub(crate) use evaluator::*;
 
@@ -136,31 +136,18 @@ impl<F, B> Polynomial<F, B> {
 
 pub(crate) fn batch_invert_assigned<F: Field>(
     assigned: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
-) -> Vec<Polynomial<F, LagrangeCoeff>> {
-    let mut assigned_denominators: Vec<_> = assigned
-        .iter()
-        .map(|f| {
-            f.iter()
-                .map(|value| value.denominator())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-    assigned_denominators
-        .iter_mut()
-        .flat_map(|f| {
-            f.iter_mut()
-                // If the denominator is trivial, we can skip it, reducing the
-                // size of the batch inversion.
-                .filter_map(|d| d.as_mut())
-        })
-        .batch_invert();
-
-    assigned
-        .iter()
-        .zip(assigned_denominators)
-        .map(|(poly, inv_denoms)| poly.invert(inv_denoms.into_iter().map(|d| d.unwrap_or(F::ONE))))
-        .collect()
+) -> impl Iterator<Item = Polynomial<F, LagrangeCoeff>> {
+    // One at a time, so that a caller that puts them on disk has only one in RAM twice.
+    assigned.into_iter().map(|poly| {
+        let mut denominators: Vec<_> = poly.iter().map(|value| value.denominator()).collect();
+        denominators
+            .iter_mut()
+            // If the denominator is trivial, we can skip it, reducing the
+            // size of the batch inversion.
+            .filter_map(|d| d.as_mut())
+            .batch_invert();
+        poly.invert(denominators.into_iter().map(|d| d.unwrap_or(F::ONE)))
+    })
 }
 
 impl<F: Field> Polynomial<Assigned<F>, LagrangeCoeff> {
