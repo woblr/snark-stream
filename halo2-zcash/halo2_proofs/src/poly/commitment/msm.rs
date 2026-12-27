@@ -135,8 +135,7 @@ impl<'a, C: CurveAffine> MSM<'a, C> {
 
     /// Perform multiexp and check that it results in zero
     pub fn eval(self) -> bool {
-        let len = self.g_scalars.as_ref().map(|v| v.len()).unwrap_or(0)
-            + self.w_scalar.map(|_| 1).unwrap_or(0)
+        let len = self.w_scalar.map(|_| 1).unwrap_or(0)
             + self.u_scalar.map(|_| 1).unwrap_or(0)
             + self.other.len();
         let mut scalars: Vec<C::Scalar> = Vec::with_capacity(len);
@@ -159,14 +158,14 @@ impl<'a, C: CurveAffine> MSM<'a, C> {
             bases.push(self.params.u);
         }
 
-        if let Some(g_scalars) = &self.g_scalars {
-            scalars.extend(g_scalars);
-            bases.extend(self.params.g.iter());
-        }
-
         assert_eq!(scalars.len(), len);
 
-        bool::from(best_multiexp(&scalars, &bases).is_identity())
+        let mut sum = best_multiexp(&scalars, &bases);
+        if let Some(g_scalars) = &self.g_scalars {
+            sum += self.params.g.multiexp(g_scalars, 0..self.params.g.len());
+        }
+
+        bool::from(sum.is_identity())
     }
 }
 

@@ -16,9 +16,10 @@ use crate::{
 #[derive(Debug)]
 pub(crate) struct Assembly {
     columns: Vec<Column<Any>>,
-    pub(crate) mapping: Vec<Vec<(usize, usize)>>,
-    aux: Vec<Vec<(usize, usize)>>,
-    sizes: Vec<Vec<usize>>,
+    /// The next cell of the cycle that each cell is in, as its column and row.
+    pub(crate) mapping: Vec<Vec<(u32, u32)>>,
+    aux: Vec<Vec<(u32, u32)>>,
+    sizes: Vec<Vec<u32>>,
 }
 
 impl Assembly {
@@ -28,7 +29,7 @@ impl Assembly {
         let mut columns = vec![];
         for i in 0..p.columns.len() {
             // Computes [(i, 0), (i, 1), ..., (i, n - 1)]
-            columns.push((0..n).map(|j| (i, j)).collect());
+            columns.push((0..n).map(|j| (i as u32, j as u32)).collect());
         }
 
         // Before any equality constraints are applied, every cell in the permutation is
@@ -38,7 +39,7 @@ impl Assembly {
             columns: p.columns.clone(),
             mapping: columns.clone(),
             aux: columns,
-            sizes: vec![vec![1usize; n]; p.columns.len()],
+            sizes: vec![vec![1; n]; p.columns.len()],
         }
     }
 
@@ -77,16 +78,19 @@ impl Assembly {
             return Ok(());
         }
 
-        if self.sizes[left_cycle.0][left_cycle.1] < self.sizes[right_cycle.0][right_cycle.1] {
+        let size = |(column, row): (u32, u32)| self.sizes[column as usize][row as usize];
+        let merged = size(left_cycle) + size(right_cycle);
+        if size(left_cycle) < size(right_cycle) {
             std::mem::swap(&mut left_cycle, &mut right_cycle);
         }
 
         // Merge the right cycle into the left one.
-        self.sizes[left_cycle.0][left_cycle.1] += self.sizes[right_cycle.0][right_cycle.1];
+        self.sizes[left_cycle.0 as usize][left_cycle.1 as usize] = merged;
         let mut i = right_cycle;
         loop {
-            self.aux[i.0][i.1] = left_cycle;
-            i = self.mapping[i.0][i.1];
+            let (column, row) = (i.0 as usize, i.1 as usize);
+            self.aux[column][row] = left_cycle;
+            i = self.mapping[column][row];
             if i == right_cycle {
                 break;
             }
@@ -125,7 +129,7 @@ impl Assembly {
             let mut poly = domain.empty_lagrange();
             parallelize(&mut poly, |poly, start| {
                 for (value, (i, j)) in poly.iter_mut().zip(&mapping[start..]) {
-                    *value = deltas[*i] * omega_powers[*j];
+                    *value = deltas[*i as usize] * omega_powers[*j as usize];
                 }
             });
             poly

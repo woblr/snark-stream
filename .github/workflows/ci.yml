@@ -126,7 +126,7 @@ jobs:
           cargo build --release --locked -p halo2_proofs --example out-of-core
           bin=$PWD/target/release/examples/out-of-core
           dir=$(mktemp -d -p /var/tmp)
-          limit=48M
+          limit=40M
           $bin params 16 params
           capped() { sudo systemd-run --scope -q -p MemoryMax=$limit -p MemorySwapMax=0 -- "$@"; }
           rc=0; capped "$bin" ram 16 params || rc=$?

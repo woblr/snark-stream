@@ -3,9 +3,7 @@ use rand_core::RngCore;
 
 use super::super::{Coeff, Polynomial};
 use super::{Blind, Params};
-use crate::arithmetic::{
-    best_multiexp, compute_inner_product, eval_polynomial, parallelize, CurveAffine,
-};
+use crate::arithmetic::{best_multiexp, compute_inner_product, eval_polynomial, CurveAffine};
 use crate::transcript::{EncodedChallenge, TranscriptWrite};
 
 use group::Curve;
@@ -93,9 +91,9 @@ pub fn create_proof<
     }
 
     // The vector `G'`. We'll be progressively collapsing this vector into smaller and
-    // smaller vectors until it is of length 1. It starts as the URS, so copy no more than
-    // the half that is left after the first round.
-    let mut g_prime = Cow::Borrowed(&params.g[..]);
+    // smaller vectors until it is of length 1. It starts as the URS, so have no more in RAM
+    // than the half that is left after the first round.
+    let mut g_prime = Cow::Borrowed(&params.g);
 
     // Perform the inner product argument, round by round.
     for j in 0..params.k {
@@ -105,8 +103,8 @@ pub fn create_proof<
         //
         // TODO: If we modify multiexp to take "extra" bases, we could speed
         // this piece up a bit by combining the multiexps.
-        let l_j = best_multiexp(&p_prime[half..], &g_prime[0..half]);
-        let r_j = best_multiexp(&p_prime[0..half], &g_prime[half..]);
+        let l_j = g_prime.multiexp(&p_prime[half..], 0..half);
+        let r_j = g_prime.multiexp(&p_prime[0..half], half..2 * half);
         let value_l_j = compute_inner_product(&p_prime[half..], &b[0..half]);
         let value_r_j = compute_inner_product(&p_prime[0..half], &b[half..]);
         let l_j_randomness = C::Scalar::random(&mut rng);
@@ -135,17 +133,8 @@ pub fn create_proof<
 
         // Collapse `G'`
         g_prime = Cow::Owned(match g_prime {
-            Cow::Borrowed(g) => {
-                let mut lo = g[..half].to_vec();
-                parallel_generator_collapse(&mut lo, &g[half..], u_j);
-                lo
-            }
-            Cow::Owned(mut g) => {
-                let (lo, hi) = g.split_at_mut(half);
-                parallel_generator_collapse(lo, hi, u_j);
-                g.truncate(half);
-                g
-            }
+            Cow::Borrowed(g) => g.collapse(u_j),
+            Cow::Owned(g) => g.into_collapsed(u_j),
         });
 
         // Update randomness (the synthetic blinding factor at the end)
@@ -161,15 +150,4 @@ pub fn create_proof<
     transcript.write_scalar(f)?;
 
     Ok(())
-}
-
-fn parallel_generator_collapse<C: CurveAffine>(g_lo: &mut [C], g_hi: &[C], challenge: C::Scalar) {
-    parallelize(g_lo, |g_lo, start| {
-        let g_hi = &g_hi[start..];
-        let mut tmp = Vec::with_capacity(g_lo.len());
-        for (g_lo, g_hi) in g_lo.iter().zip(g_hi.iter()) {
-            tmp.push(g_lo.to_curve() + &(*g_hi * challenge));
-        }
-        C::Curve::batch_normalize(&tmp, g_lo);
-    });
 }

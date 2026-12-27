@@ -26,10 +26,10 @@ index 0d87a21..644c10f 100644
  criterion = "0.3"
 diff --git a/halo2_proofs/examples/out-of-core.rs b/halo2_proofs/examples/out-of-core.rs
 new file mode 100644
-index 0000000..f9d76e6
+index 0000000..c18beb5
 --- /dev/null
 +++ b/halo2_proofs/examples/out-of-core.rs
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,214 @@
 +//! snark-stream: key generation and one proof with the polynomials in RAM or on disk,
 +//! for comparing their peak RSS. The proofs are the same.
 +//!
@@ -192,7 +192,13 @@ index 0000000..f9d76e6
 +    let dir = args.get(4).map_or("/var/tmp", String::as_str);
 +
 +    let mut file = BufReader::new(File::open(params).expect("open the params file"));
-+    let params: Params<EqAffine> = Params::read(&mut file).expect("read the params file");
++    let params: Params<EqAffine> = if mode == "disk" {
++        Params::read_to_disk(&mut file, Path::new(dir))
++    } else {
++        Params::read(&mut file)
++    }
++    .expect("read the params file");
++    drop(file);
 +    let circuit = Chain {
 +        a: Value::known(Fp::from(7)),
 +        k,
@@ -238,6 +244,151 @@ index 0000000..f9d76e6
 +        &hash[..32]
 +    );
 +}
+diff --git a/halo2_proofs/src/arithmetic.rs b/halo2_proofs/src/arithmetic.rs
+index 8912fab..60332f3 100644
+--- a/halo2_proofs/src/arithmetic.rs
++++ b/halo2_proofs/src/arithmetic.rs
+@@ -71,7 +71,7 @@ impl<C: CurveAffine> Buckets<C> {
+         }
+     }
+ 
+-    fn sum(&mut self, coeffs: &[C::Scalar], bases: &[C], i: usize) -> C::Curve {
++    fn fill(&mut self, coeffs: &[C::Scalar], bases: &[C], i: usize) {
+         // get segmentation and add coeff to buckets content
+         for (coeff, base) in coeffs.iter().zip(bases.iter()) {
+             let seg = self.get_at::<C::Scalar>(i, &coeff.to_repr());
+@@ -79,6 +79,9 @@ impl<C: CurveAffine> Buckets<C> {
+                 self.coeffs[seg - 1].add_assign(base);
+             }
+         }
++    }
++
++    fn sum(&self) -> C::Curve {
+         // Summation by parts
+         // e.g. 3a + 2b + 1c = a +
+         //                    (a) + b +
+@@ -141,41 +144,75 @@ pub fn small_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::C
+ ///
+ /// This will use multithreading if beneficial.
+ pub fn best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Curve {
+-    assert_eq!(coeffs.len(), bases.len());
++    let mut sum = Multiexp::new(bases.len());
++    sum.add(coeffs, bases);
++    sum.finish()
++}
+ 
+-    let c = if bases.len() < 4 {
+-        1
+-    } else if bases.len() < 32 {
+-        3
+-    } else {
+-        (f64::from(bases.len() as u32)).ln().ceil() as usize
+-    };
++/// snark-stream: a multi-exponentiation that is given its terms in parts.
++pub(crate) struct Multiexp<C: CurveAffine> {
++    c: usize,
++    multi_buckets: Vec<Buckets<C>>,
++    parallel: bool,
++}
+ 
+-    let mut multi_buckets: Vec<Buckets<C>> = vec![Buckets::new(c); (256 / c) + 1];
+-    let num_threads = multicore::current_num_threads();
+-    if coeffs.len() > num_threads {
+-        multi_buckets
+-            .par_iter_mut()
+-            .enumerate()
+-            .rev()
+-            .map(|(i, buckets)| {
+-                let mut acc = buckets.sum(coeffs, bases, i);
+-                (0..c * i).for_each(|_| acc = acc.double());
+-                acc
+-            })
+-            .the_best_reduce(C::Curve::identity, |a, b| a + b)
+-            .expect("multi_buckets always contains at least 1 bucket")
+-    } else {
+-        multi_buckets
+-            .iter_mut()
+-            .enumerate()
+-            .rev()
+-            .map(|(i, buckets)| buckets.sum(coeffs, bases, i))
+-            .fold(C::Curve::identity(), |mut sum, bucket| {
+-                // restore original evaluation point
+-                (0..c).for_each(|_| sum = sum.double());
+-                sum + bucket
+-            })
++impl<C: CurveAffine> Multiexp<C> {
++    /// For `len` terms in all.
++    pub(crate) fn new(len: usize) -> Self {
++        let c = if len < 4 {
++            1
++        } else if len < 32 {
++            3
++        } else {
++            (f64::from(len as u32)).ln().ceil() as usize
++        };
++
++        Multiexp {
++            c,
++            multi_buckets: vec![Buckets::new(c); (256 / c) + 1],
++            parallel: len > multicore::current_num_threads(),
++        }
++    }
++
++    pub(crate) fn add(&mut self, coeffs: &[C::Scalar], bases: &[C]) {
++        assert_eq!(coeffs.len(), bases.len());
++
++        if self.parallel {
++            self.multi_buckets
++                .par_iter_mut()
++                .enumerate()
++                .for_each(|(i, buckets)| buckets.fill(coeffs, bases, i));
++        } else {
++            for (i, buckets) in self.multi_buckets.iter_mut().enumerate() {
++                buckets.fill(coeffs, bases, i);
++            }
++        }
++    }
++
++    pub(crate) fn finish(mut self) -> C::Curve {
++        let c = self.c;
++        if self.parallel {
++            self.multi_buckets
++                .par_iter_mut()
++                .enumerate()
++                .rev()
++                .map(|(i, buckets)| {
++                    let mut acc = buckets.sum();
++                    (0..c * i).for_each(|_| acc = acc.double());
++                    acc
++                })
++                .the_best_reduce(C::Curve::identity, |a, b| a + b)
++                .expect("multi_buckets always contains at least 1 bucket")
++        } else {
++            self.multi_buckets.iter().rev().map(Buckets::sum).fold(
++                C::Curve::identity(),
++                |mut sum, bucket| {
++                    // restore original evaluation point
++                    (0..c).for_each(|_| sum = sum.double());
++                    sum + bucket
++                },
++            )
++        }
+     }
+ }
+ 
+diff --git a/halo2_proofs/src/dev.rs b/halo2_proofs/src/dev.rs
+index c020832..b628d0c 100644
+--- a/halo2_proofs/src/dev.rs
++++ b/halo2_proofs/src/dev.rs
+@@ -861,7 +861,7 @@ impl<F: Field + Ord> MockProver<F> {
+                     // value is preserved by the mapping.
+                     values.iter().enumerate().filter_map(move |(row, cell)| {
+                         let original_cell = original(column, row);
+-                        let permuted_cell = original(cell.0, cell.1);
++                        let permuted_cell = original(cell.0 as usize, cell.1 as usize);
+                         if original_cell == permuted_cell {
+                             None
+                         } else {
 diff --git a/halo2_proofs/src/plonk.rs b/halo2_proofs/src/plonk.rs
 index e96cf3f..18c78f6 100644
 --- a/halo2_proofs/src/plonk.rs
@@ -297,7 +448,7 @@ index e96cf3f..18c78f6 100644
  
  impl<C: CurveAffine> VerifyingKey<C> {
 diff --git a/halo2_proofs/src/plonk/keygen.rs b/halo2_proofs/src/plonk/keygen.rs
-index bb26d5a..f41266f 100644
+index bb26d5a..24179be 100644
 --- a/halo2_proofs/src/plonk/keygen.rs
 +++ b/halo2_proofs/src/plonk/keygen.rs
 @@ -1,6 +1,6 @@
@@ -308,16 +459,69 @@ index bb26d5a..f41266f 100644
  
  use ff::{Field, FromUniformBytes};
  use group::Curve;
-@@ -16,7 +16,7 @@ use crate::{
+@@ -10,15 +10,15 @@ use super::{
+         Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner, Instance,
+         Selector,
+     },
+-    permutation, Assigned, Error, LagrangeCoeff, Polynomial, ProvingKey, VerifyingKey,
++    permutation, Assigned, Error, ProvingKey, VerifyingKey,
+ };
+ use crate::{
      arithmetic::CurveAffine,
      circuit::Value,
      poly::{
 -        batch_invert_assigned,
-+        self, batch_invert_assigned,
++        self,
          commitment::{Blind, Params},
-         EvaluationDomain,
+-        EvaluationDomain,
++        AssignedColumn, EvaluationDomain,
      },
-@@ -218,22 +218,16 @@ where
+ };
+ 
+@@ -47,7 +47,7 @@ where
+ #[derive(Debug)]
+ struct Assembly<F: Field> {
+     k: u32,
+-    fixed: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
++    fixed: Vec<AssignedColumn<F>>,
+     permutation: permutation::keygen::Assembly,
+     selectors: Vec<Vec<bool>>,
+     // A range of available rows for assignment and copies.
+@@ -125,11 +125,11 @@ impl<F: Field> Assignment<F> for Assembly<F> {
+             return Err(Error::not_enough_rows_available(self.k));
+         }
+ 
+-        *self
+-            .fixed
++        let value = to().into_field().assign()?;
++        self.fixed
+             .get_mut(column.index())
+-            .and_then(|v| v.get_mut(row))
+-            .ok_or(Error::BoundsFailure)? = to().into_field().assign()?;
++            .and_then(|v| v.set(row, value))
++            .ok_or(Error::BoundsFailure)?;
+ 
+         Ok(())
+     }
+@@ -166,7 +166,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
+ 
+         let filler = to.assign()?;
+         for row in self.usable_rows.clone().skip(from_row) {
+-            col[row] = filler;
++            col.set(row, filler).ok_or(Error::BoundsFailure)?;
+         }
+ 
+         Ok(())
+@@ -203,7 +203,7 @@ where
+ 
+     let mut assembly: Assembly<C::Scalar> = Assembly {
+         k: params.k,
+-        fixed: vec![domain.empty_lagrange_assigned(); cs.num_fixed_columns],
++        fixed: vec![AssignedColumn::new(params.n as usize); cs.num_fixed_columns],
+         permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
+         selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
+         usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
+@@ -218,22 +218,19 @@ where
          cs.constants.clone(),
      )?;
  
@@ -336,7 +540,10 @@ index bb26d5a..f41266f 100644
 -    let fixed_commitments = fixed
 -        .iter()
 -        .map(|poly| params.commit_lagrange(poly, Blind::default()).to_affine())
-+    let mut fixed_commitments: Vec<_> = batch_invert_assigned(assembly.fixed)
++    let mut fixed_commitments: Vec<_> = assembly
++        .fixed
++        .into_iter()
++        .map(AssignedColumn::invert)
 +        .map(|poly| params.commit_lagrange(&poly, Blind::default()).to_affine())
          .collect();
 +    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
@@ -349,7 +556,7 @@ index bb26d5a..f41266f 100644
  
      Ok(VerifyingKey::from_parts(
          domain,
-@@ -249,6 +243,35 @@ pub fn keygen_pk<C, ConcreteCircuit>(
+@@ -249,6 +246,35 @@ pub fn keygen_pk<C, ConcreteCircuit>(
      vk: VerifyingKey<C>,
      circuit: &ConcreteCircuit,
  ) -> Result<ProvingKey<C>, Error>
@@ -385,13 +592,25 @@ index bb26d5a..f41266f 100644
  where
      C: CurveAffine,
      ConcreteCircuit: Circuit<C::Scalar>,
-@@ -279,34 +302,31 @@ where
+@@ -264,7 +290,7 @@ where
+ 
+     let mut assembly: Assembly<C::Scalar> = Assembly {
+         k: params.k,
+-        fixed: vec![vk.domain.empty_lagrange_assigned(); cs.num_fixed_columns],
++        fixed: vec![AssignedColumn::new(params.n as usize); cs.num_fixed_columns],
+         permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
+         selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
+         usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
+@@ -279,34 +305,34 @@ where
          cs.constants.clone(),
      )?;
  
 -    let mut fixed = batch_invert_assigned(assembly.fixed);
 +    let store = |poly| poly::Column::store(poly, scratch);
-+    let mut fixed_values = batch_invert_assigned(assembly.fixed)
++    let mut fixed_values = assembly
++        .fixed
++        .into_iter()
++        .map(AssignedColumn::invert)
 +        .map(store)
 +        .collect::<Result<Vec<_>, _>>()?;
      let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
@@ -436,7 +655,7 @@ index bb26d5a..f41266f 100644
  
      // Compute l_blind(X) which evaluates to 1 for each blinding factor row
      // and 0 otherwise over the domain.
-@@ -315,23 +335,24 @@ where
+@@ -315,23 +341,24 @@ where
          *evaluation = C::Scalar::ONE;
      }
      let l_blind = vk.domain.lagrange_to_coeff(l_blind);
@@ -754,10 +973,10 @@ index c81de27..68871cd 100644
 +    pub(super) cosets: Vec<poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>>,
  }
 diff --git a/halo2_proofs/src/plonk/permutation/keygen.rs b/halo2_proofs/src/plonk/permutation/keygen.rs
-index e328ed5..8a41028 100644
+index e328ed5..f6c62ff 100644
 --- a/halo2_proofs/src/plonk/permutation/keygen.rs
 +++ b/halo2_proofs/src/plonk/permutation/keygen.rs
-@@ -1,15 +1,15 @@
+@@ -1,24 +1,25 @@
 -use group::{
 -    ff::{Field, PrimeField},
 -    Curve,
@@ -779,7 +998,62 @@ index e328ed5..8a41028 100644
      },
  };
  
-@@ -99,114 +99,70 @@ impl Assembly {
+ #[derive(Debug)]
+ pub(crate) struct Assembly {
+     columns: Vec<Column<Any>>,
+-    pub(crate) mapping: Vec<Vec<(usize, usize)>>,
+-    aux: Vec<Vec<(usize, usize)>>,
+-    sizes: Vec<Vec<usize>>,
++    /// The next cell of the cycle that each cell is in, as its column and row.
++    pub(crate) mapping: Vec<Vec<(u32, u32)>>,
++    aux: Vec<Vec<(u32, u32)>>,
++    sizes: Vec<Vec<u32>>,
+ }
+ 
+ impl Assembly {
+@@ -28,7 +29,7 @@ impl Assembly {
+         let mut columns = vec![];
+         for i in 0..p.columns.len() {
+             // Computes [(i, 0), (i, 1), ..., (i, n - 1)]
+-            columns.push((0..n).map(|j| (i, j)).collect());
++            columns.push((0..n).map(|j| (i as u32, j as u32)).collect());
+         }
+ 
+         // Before any equality constraints are applied, every cell in the permutation is
+@@ -38,7 +39,7 @@ impl Assembly {
+             columns: p.columns.clone(),
+             mapping: columns.clone(),
+             aux: columns,
+-            sizes: vec![vec![1usize; n]; p.columns.len()],
++            sizes: vec![vec![1; n]; p.columns.len()],
+         }
+     }
+ 
+@@ -77,16 +78,19 @@ impl Assembly {
+             return Ok(());
+         }
+ 
+-        if self.sizes[left_cycle.0][left_cycle.1] < self.sizes[right_cycle.0][right_cycle.1] {
++        let size = |(column, row): (u32, u32)| self.sizes[column as usize][row as usize];
++        let merged = size(left_cycle) + size(right_cycle);
++        if size(left_cycle) < size(right_cycle) {
+             std::mem::swap(&mut left_cycle, &mut right_cycle);
+         }
+ 
+         // Merge the right cycle into the left one.
+-        self.sizes[left_cycle.0][left_cycle.1] += self.sizes[right_cycle.0][right_cycle.1];
++        self.sizes[left_cycle.0 as usize][left_cycle.1 as usize] = merged;
+         let mut i = right_cycle;
+         loop {
+-            self.aux[i.0][i.1] = left_cycle;
+-            i = self.mapping[i.0][i.1];
++            let (column, row) = (i.0 as usize, i.1 as usize);
++            self.aux[column][row] = left_cycle;
++            i = self.mapping[column][row];
+             if i == right_cycle {
+                 break;
+             }
+@@ -99,114 +103,70 @@ impl Assembly {
          Ok(())
      }
  
@@ -830,7 +1104,7 @@ index e328ed5..8a41028 100644
 +            let mut poly = domain.empty_lagrange();
 +            parallelize(&mut poly, |poly, start| {
 +                for (value, (i, j)) in poly.iter_mut().zip(&mapping[start..]) {
-+                    *value = deltas[*i] * omega_powers[*j];
++                    *value = deltas[*i as usize] * omega_powers[*j as usize];
                  }
 -
 -                deltaomega.push(omega_powers);
@@ -1226,7 +1500,7 @@ index a417428..ef2a1e8 100644
                              poly: &set.permutation_product_poly,
                              blind: set.permutation_product_blind,
 diff --git a/halo2_proofs/src/plonk/prover.rs b/halo2_proofs/src/plonk/prover.rs
-index a0621ff..015490b 100644
+index a0621ff..0ad583e 100644
 --- a/halo2_proofs/src/plonk/prover.rs
 +++ b/halo2_proofs/src/plonk/prover.rs
 @@ -6,8 +6,8 @@ use std::ops::RangeTo;
@@ -1240,17 +1514,22 @@ index a0621ff..015490b 100644
      },
      lookup, permutation, vanishing, ChallengeBeta, ChallengeGamma, ChallengeTheta, ChallengeX,
      ChallengeY, Error, ProvingKey,
-@@ -19,8 +19,8 @@ use crate::{
+@@ -19,12 +19,12 @@ use crate::{
      poly::{
          self,
          commitment::{Blind, Params},
 -        multiopen::{self, ProverQuery},
 -        Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial,
 +        multiopen::{self, ColumnQuery},
-+        Coeff, LagrangeCoeff, Polynomial, Rotation,
++        Coeff, LagrangeCoeff, Rotation,
      },
  };
  use crate::{
+-    poly::batch_invert_assigned,
++    poly::AssignedColumn,
+     transcript::{EncodedChallenge, TranscriptWrite},
+ };
+ 
 @@ -68,9 +68,8 @@ pub fn create_proof<
      let meta = &pk.vk.cs;
  
@@ -1280,7 +1559,7 @@ index a0621ff..015490b 100644
              let mut instance_commitments =
                  vec![C::identity(); instance_commitments_projective.len()];
              C::Curve::batch_normalize(&instance_commitments_projective, &mut instance_commitments);
-@@ -106,33 +105,23 @@ pub fn create_proof<
+@@ -106,39 +105,29 @@ pub fn create_proof<
  
              let instance_polys: Vec<_> = instance_values
                  .iter()
@@ -1319,7 +1598,39 @@ index a0621ff..015490b 100644
          .iter()
          .zip(instances.iter())
          .map(|(circuit, instances)| -> Result<AdviceSingle<C>, Error> {
-@@ -288,14 +277,15 @@ pub fn create_proof<
+             struct WitnessCollection<'a, F: Field> {
+                 k: u32,
+-                pub advice: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
++                pub advice: Vec<AssignedColumn<F>>,
+                 instances: &'a [&'a [F]],
+                 usable_rows: RangeTo<usize>,
+                 _marker: std::marker::PhantomData<F>,
+@@ -205,11 +194,11 @@ pub fn create_proof<
+                         return Err(Error::not_enough_rows_available(self.k));
+                     }
+ 
+-                    *self
+-                        .advice
++                    let value = to().into_field().assign()?;
++                    self.advice
+                         .get_mut(column.index())
+-                        .and_then(|v| v.get_mut(row))
+-                        .ok_or(Error::BoundsFailure)? = to().into_field().assign()?;
++                        .and_then(|v| v.set(row, value))
++                        .ok_or(Error::BoundsFailure)?;
+ 
+                     Ok(())
+                 }
+@@ -270,7 +259,7 @@ pub fn create_proof<
+ 
+             let mut witness = WitnessCollection {
+                 k: params.k,
+-                advice: vec![domain.empty_lagrange_assigned(); meta.num_advice_columns],
++                advice: vec![AssignedColumn::new(params.n as usize); meta.num_advice_columns],
+                 instances,
+                 // The prover will not be allowed to assign values to advice
+                 // cells that exist within inactive rows, which include some
+@@ -288,14 +277,18 @@ pub fn create_proof<
                  meta.constants.clone(),
              )?;
  
@@ -1331,7 +1642,10 @@ index a0621ff..015490b 100644
 -                    *cell = C::Scalar::random(&mut rng);
 -                }
 -            }
-+            let advice = batch_invert_assigned(witness.advice)
++            let advice = witness
++                .advice
++                .into_iter()
++                .map(AssignedColumn::invert)
 +                .map(|mut advice| {
 +                    // Add blinding factors to advice columns
 +                    for cell in &mut advice[unusable_rows_start..] {
@@ -1343,7 +1657,7 @@ index a0621ff..015490b 100644
  
              // Compute commitments to advice column polynomials
              let advice_blinds: Vec<_> = advice
-@@ -305,8 +295,8 @@ pub fn create_proof<
+@@ -305,8 +298,8 @@ pub fn create_proof<
              let advice_commitments_projective: Vec<_> = advice
                  .iter()
                  .zip(advice_blinds.iter())
@@ -1354,7 +1668,7 @@ index a0621ff..015490b 100644
              let mut advice_commitments = vec![C::identity(); advice_commitments_projective.len()];
              C::Curve::batch_normalize(&advice_commitments_projective, &mut advice_commitments);
              let advice_commitments = advice_commitments;
-@@ -317,20 +307,13 @@ pub fn create_proof<
+@@ -317,20 +310,13 @@ pub fn create_proof<
              }
  
              let advice_polys: Vec<_> = advice
@@ -1377,7 +1691,7 @@ index a0621ff..015490b 100644
                  advice_blinds,
              })
          })
-@@ -343,7 +326,7 @@ pub fn create_proof<
+@@ -343,7 +329,7 @@ pub fn create_proof<
      let fixed_values: Vec<_> = pk
          .fixed_values
          .iter()
@@ -1386,7 +1700,7 @@ index a0621ff..015490b 100644
          .collect();
  
      // Register advice values with the polynomial evaluator.
-@@ -353,7 +336,7 @@ pub fn create_proof<
+@@ -353,7 +339,7 @@ pub fn create_proof<
              advice
                  .advice_values
                  .iter()
@@ -1395,7 +1709,7 @@ index a0621ff..015490b 100644
                  .collect::<Vec<_>>()
          })
          .collect();
-@@ -365,7 +348,7 @@ pub fn create_proof<
+@@ -365,7 +351,7 @@ pub fn create_proof<
              instance
                  .instance_values
                  .iter()
@@ -1404,7 +1718,7 @@ index a0621ff..015490b 100644
                  .collect::<Vec<_>>()
          })
          .collect();
-@@ -377,7 +360,7 @@ pub fn create_proof<
+@@ -377,7 +363,7 @@ pub fn create_proof<
      let fixed_cosets: Vec<_> = pk
          .fixed_cosets
          .iter()
@@ -1413,7 +1727,7 @@ index a0621ff..015490b 100644
          .collect();
  
      // Register advice cosets with the polynomial evaluator.
-@@ -385,37 +368,43 @@ pub fn create_proof<
+@@ -385,37 +371,43 @@ pub fn create_proof<
          .iter()
          .map(|advice| {
              advice
@@ -1469,7 +1783,7 @@ index a0621ff..015490b 100644
  
      // Sample theta challenge for keeping lookup columns linearly independent
      let theta: ChallengeTheta<_> = transcript.squeeze_challenge_scalar();
-@@ -452,6 +441,7 @@ pub fn create_proof<
+@@ -452,6 +444,7 @@ pub fn create_proof<
                  .collect()
          })
          .collect::<Result<Vec<_>, _>>()?;
@@ -1477,7 +1791,7 @@ index a0621ff..015490b 100644
  
      // Sample beta challenge
      let beta: ChallengeBeta<_> = transcript.squeeze_challenge_scalar();
-@@ -480,6 +470,11 @@ pub fn create_proof<
+@@ -480,6 +473,11 @@ pub fn create_proof<
          })
          .collect::<Result<Vec<_>, _>>()?;
  
@@ -1489,7 +1803,7 @@ index a0621ff..015490b 100644
      let lookups: Vec<Vec<lookup::prover::Committed<C, _>>> = lookups
          .into_iter()
          .map(|lookups| -> Result<Vec<_>, _> {
-@@ -502,7 +497,7 @@ pub fn create_proof<
+@@ -502,7 +500,7 @@ pub fn create_proof<
          .collect::<Result<Vec<_>, _>>()?;
  
      // Commit to the vanishing argument's random polynomial for blinding h(x_3)
@@ -1498,7 +1812,7 @@ index a0621ff..015490b 100644
  
      // Obtain challenge for keeping all separate gates linearly independent
      let y: ChallengeY<_> = transcript.squeeze_challenge_scalar();
-@@ -587,7 +582,7 @@ pub fn create_proof<
+@@ -587,7 +585,7 @@ pub fn create_proof<
      // Construct the vanishing argument's h(X) commitments
      let vanishing = vanishing.construct(
          params,
@@ -1507,7 +1821,7 @@ index a0621ff..015490b 100644
          coset_evaluator,
          expressions,
          y,
-@@ -600,59 +595,24 @@ pub fn create_proof<
+@@ -600,59 +598,24 @@ pub fn create_proof<
  
      // Compute and hash instance evals for each circuit instance
      for instance in instance.iter() {
@@ -1574,7 +1888,7 @@ index a0621ff..015490b 100644
  
      // Evaluate common permutation data
      pk.permutation.evaluate(x, transcript)?;
-@@ -686,7 +646,7 @@ pub fn create_proof<
+@@ -686,7 +649,7 @@ pub fn create_proof<
                          .cs
                          .instance_queries
                          .iter()
@@ -1583,7 +1897,7 @@ index a0621ff..015490b 100644
                              point: domain.rotate_omega(*x, at),
                              poly: &instance.instance_polys[column.index()],
                              blind: Blind::default(),
-@@ -697,7 +657,7 @@ pub fn create_proof<
+@@ -697,7 +660,7 @@ pub fn create_proof<
                          .cs
                          .advice_queries
                          .iter()
@@ -1592,7 +1906,7 @@ index a0621ff..015490b 100644
                              point: domain.rotate_omega(*x, at),
                              poly: &advice.advice_polys[column.index()],
                              blind: advice.advice_blinds[column.index()],
-@@ -711,7 +671,7 @@ pub fn create_proof<
+@@ -711,7 +674,7 @@ pub fn create_proof<
                  .cs
                  .fixed_queries
                  .iter()
@@ -1601,7 +1915,7 @@ index a0621ff..015490b 100644
                      point: domain.rotate_omega(*x, at),
                      poly: &pk.fixed_polys[column.index()],
                      blind: Blind::default(),
-@@ -721,7 +681,31 @@ pub fn create_proof<
+@@ -721,7 +684,31 @@ pub fn create_proof<
          // We query the h(X) polynomial at x
          .chain(vanishing.open(x));
  
@@ -1889,7 +2203,7 @@ index 15b90f1..aaad2b9 100644
                  poly: &self.committed.random_poly,
                  blind: self.committed.random_blind,
 diff --git a/halo2_proofs/src/poly.rs b/halo2_proofs/src/poly.rs
-index 9ae0889..0ae5679 100644
+index 9ae0889..0b1d8c1 100644
 --- a/halo2_proofs/src/poly.rs
 +++ b/halo2_proofs/src/poly.rs
 @@ -11,11 +11,13 @@ use std::fmt::Debug;
@@ -1906,10 +2220,12 @@ index 9ae0889..0ae5679 100644
  pub use domain::*;
  pub(crate) use evaluator::*;
  
-@@ -134,31 +136,18 @@ impl<F, B> Polynomial<F, B> {
+@@ -132,53 +134,89 @@ impl<F, B> Polynomial<F, B> {
+     }
+ }
  
- pub(crate) fn batch_invert_assigned<F: Field>(
-     assigned: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
+-pub(crate) fn batch_invert_assigned<F: Field>(
+-    assigned: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
 -) -> Vec<Polynomial<F, LagrangeCoeff>> {
 -    let mut assigned_denominators: Vec<_> = assigned
 -        .iter()
@@ -1935,24 +2251,108 @@ index 9ae0889..0ae5679 100644
 -        .zip(assigned_denominators)
 -        .map(|(poly, inv_denoms)| poly.invert(inv_denoms.into_iter().map(|d| d.unwrap_or(F::ONE))))
 -        .collect()
-+) -> impl Iterator<Item = Polynomial<F, LagrangeCoeff>> {
-+    // One at a time, so that a caller that puts them on disk has only one in RAM twice.
-+    assigned.into_iter().map(|poly| {
-+        let mut denominators: Vec<_> = poly.iter().map(|value| value.denominator()).collect();
++/// snark-stream: the cells of a column while they are being assigned. Most circuits use few
++/// fractions, so there is only room for denominators once a column has one; that takes less
++/// than half of what a vector of [`Assigned`] does.
++#[derive(Clone, Debug)]
++pub(crate) struct AssignedColumn<F: Field> {
++    numerators: Vec<F>,
++    /// Empty, or one for each numerator.
++    denominators: Vec<F>,
+ }
+ 
+-impl<F: Field> Polynomial<Assigned<F>, LagrangeCoeff> {
+-    pub(crate) fn invert(
+-        &self,
+-        inv_denoms: impl ExactSizeIterator<Item = F>,
+-    ) -> Polynomial<F, LagrangeCoeff> {
+-        assert_eq!(inv_denoms.len(), self.values.len());
++impl<F: Field> AssignedColumn<F> {
++    pub(crate) fn new(len: usize) -> Self {
++        AssignedColumn {
++            numerators: vec![F::ZERO; len],
++            denominators: vec![],
++        }
++    }
++
++    /// Returns `None` if there is no such row.
++    pub(crate) fn set(&mut self, row: usize, value: Assigned<F>) -> Option<()> {
++        *self.numerators.get_mut(row)? = value.numerator();
++        let denominator = value.denominator();
++        if denominator.is_some() && self.denominators.is_empty() {
++            self.denominators = vec![F::ONE; self.numerators.len()];
++        }
++        if let Some(old) = self.denominators.get_mut(row) {
++            *old = denominator.unwrap_or(F::ONE);
++        }
++        Some(())
++    }
++
++    /// Does the divisions, where dividing by zero gives zero.
++    pub(crate) fn invert(self) -> Polynomial<F, LagrangeCoeff> {
++        let AssignedColumn {
++            numerators: mut values,
++            mut denominators,
++        } = self;
 +        denominators
 +            .iter_mut()
 +            // If the denominator is trivial, we can skip it, reducing the
 +            // size of the batch inversion.
-+            .filter_map(|d| d.as_mut())
++            .filter(|d| **d != F::ONE)
 +            .batch_invert();
-+        poly.invert(denominators.into_iter().map(|d| d.unwrap_or(F::ONE)))
-+    })
++        for (value, denominator) in values.iter_mut().zip(denominators) {
++            *value *= denominator;
++        }
+         Polynomial {
+-            values: self
+-                .values
+-                .iter()
+-                .zip(inv_denoms)
+-                .map(|(a, inv_den)| a.numerator() * inv_den)
+-                .collect(),
+-            _marker: self._marker,
++            values,
++            _marker: PhantomData,
+         }
+     }
  }
  
- impl<F: Field> Polynomial<Assigned<F>, LagrangeCoeff> {
++#[test]
++fn test_assigned_column() {
++    use crate::pasta::Fp;
++
++    let (two, six) = (Fp::from(2), Fp::from(6));
++    let mut column = AssignedColumn::new(6);
++    let rows = [
++        (0, Assigned::Trivial(two), two),
++        (1, Assigned::Rational(six, two), Fp::from(3)),
++        (2, Assigned::Rational(six, Fp::ZERO), Fp::ZERO),
++        (3, Assigned::Zero, Fp::ZERO),
++        (
++            4,
++            Assigned::Rational(two, six),
++            Fp::from(3).invert().unwrap(),
++        ),
++        // A later assignment replaces an earlier one, denominator included.
++        (4, Assigned::Trivial(six), six),
++    ];
++    for (row, value, _) in rows {
++        assert!(column.set(row, value).is_some());
++    }
++    assert!(column.set(6, Assigned::Zero).is_none());
++    let values = column.invert();
++    for row in 0..6 {
++        let last = rows.iter().rev().find(|(r, _, _)| *r == row);
++        assert_eq!(values[row], last.map_or(Fp::ZERO, |(_, _, value)| *value));
++    }
++}
++
+ impl<'a, F: Field, B: Basis> Add<&'a Polynomial<F, B>> for Polynomial<F, B> {
+     type Output = Polynomial<F, B>;
+ 
 diff --git a/halo2_proofs/src/poly/column.rs b/halo2_proofs/src/poly/column.rs
 new file mode 100644
-index 0000000..b9cb413
+index 0000000..17827b6
 --- /dev/null
 +++ b/halo2_proofs/src/poly/column.rs
 @@ -0,0 +1,311 @@
@@ -2169,7 +2569,7 @@ index 0000000..b9cb413
 +/// Open a new, private scratch file in `dir` that vanishes when it is closed: the
 +/// name is unique, so provers sharing a directory cannot touch each other's data,
 +/// and it is unlinked at once, so its space is reclaimed even after an OOM kill.
-+fn scratch_file(dir: &Path) -> io::Result<File> {
++pub(super) fn scratch_file(dir: &Path) -> io::Result<File> {
 +    use std::sync::atomic::{AtomicU64, Ordering};
 +    static NEXT: AtomicU64 = AtomicU64::new(0);
 +    loop {
@@ -2195,7 +2595,7 @@ index 0000000..b9cb413
 +/// against a memory cgroup and cannot be reclaimed until written, so they can get a
 +/// process killed that is itself using next to nothing. See `write_back_at` in
 +/// `halo2-stream`, which this copies because it has to build with Rust 1.60.
-+fn write_back_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
++pub(super) fn write_back_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
 +    file.write_all_at(bytes, offset)?;
 +    #[cfg(target_os = "linux")]
 +    {
@@ -2268,10 +2668,57 @@ index 0000000..b9cb413
 +    }
 +}
 diff --git a/halo2_proofs/src/poly/commitment.rs b/halo2_proofs/src/poly/commitment.rs
-index aff4ed6..d83eaf1 100644
+index aff4ed6..aa905de 100644
 --- a/halo2_proofs/src/poly/commitment.rs
 +++ b/halo2_proofs/src/poly/commitment.rs
-@@ -117,16 +117,7 @@ impl<C: CurveAffine> Params<C> {
+@@ -4,13 +4,14 @@
+ //! [halo]: https://eprint.iacr.org/2019/1021
+ 
+ use super::{Coeff, LagrangeCoeff, Polynomial};
+-use crate::arithmetic::{best_fft, best_multiexp, parallelize, CurveAffine, CurveExt};
++use crate::arithmetic::{best_fft, parallelize, CurveAffine, CurveExt};
+ use crate::helpers::CurveRead;
+ 
+ use ff::{Field, PrimeField};
+ use group::{prime::PrimeCurveAffine, Curve, Group};
+ use std::ops::{Add, AddAssign, Mul, MulAssign};
+ 
++mod generators;
+ mod msm;
+ mod prover;
+ mod verifier;
+@@ -19,15 +20,16 @@ pub use msm::MSM;
+ pub use prover::create_proof;
+ pub use verifier::{verify_proof, Accumulator, Guard};
+ 
+-use std::io;
++use generators::Generators;
++use std::{io, path::Path};
+ 
+ /// These are the public parameters for the polynomial commitment scheme.
+ #[derive(Clone, Debug)]
+ pub struct Params<C: CurveAffine> {
+     pub(crate) k: u32,
+     pub(crate) n: u64,
+-    pub(crate) g: Vec<C>,
+-    pub(crate) g_lagrange: Vec<C>,
++    pub(crate) g: Generators<C>,
++    pub(crate) g_lagrange: Generators<C>,
+     pub(crate) w: C,
+     pub(crate) u: C,
+ }
+@@ -106,8 +108,8 @@ impl<C: CurveAffine> Params<C> {
+         Params {
+             k,
+             n,
+-            g,
+-            g_lagrange,
++            g: Generators::Resident(g),
++            g_lagrange: Generators::Resident(g_lagrange),
+             w,
+             u,
+         }
+@@ -117,16 +119,7 @@ impl<C: CurveAffine> Params<C> {
      /// slice of coefficients. The commitment will be blinded by the blinding
      /// factor `r`.
      pub fn commit(&self, poly: &Polynomial<C::Scalar, Coeff>, r: Blind<C::Scalar>) -> C::Curve {
@@ -2285,11 +2732,11 @@ index aff4ed6..d83eaf1 100644
 -        tmp_bases.push(self.w);
 -
 -        best_multiexp::<C>(&tmp_scalars, &tmp_bases)
-+        best_multiexp::<C>(poly, &self.g) + self.w * r.0
++        self.g.multiexp(poly, 0..self.g.len()) + self.w * r.0
      }
  
      /// This commits to a polynomial using its evaluations over the $2^k$ size
-@@ -137,16 +128,7 @@ impl<C: CurveAffine> Params<C> {
+@@ -137,16 +130,7 @@ impl<C: CurveAffine> Params<C> {
          poly: &Polynomial<C::Scalar, LagrangeCoeff>,
          r: Blind<C::Scalar>,
      ) -> C::Curve {
@@ -2303,15 +2750,364 @@ index aff4ed6..d83eaf1 100644
 -        tmp_bases.push(self.w);
 -
 -        best_multiexp::<C>(&tmp_scalars, &tmp_bases)
-+        best_multiexp::<C>(poly, &self.g_lagrange) + self.w * r.0
++        self.g_lagrange.multiexp(poly, 0..self.g_lagrange.len()) + self.w * r.0
      }
  
      /// Generates an empty multiscalar multiplication struct using the
+@@ -157,7 +141,7 @@ impl<C: CurveAffine> Params<C> {
+ 
+     /// Getter for g generators
+     pub fn get_g(&self) -> Vec<C> {
+-        self.g.clone()
++        self.g.to_vec()
+     }
+ 
+     /// Get the circuit size parameter k
+@@ -168,11 +152,12 @@ impl<C: CurveAffine> Params<C> {
+     /// Writes params to a buffer.
+     pub fn write<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+         writer.write_all(&self.k.to_le_bytes())?;
+-        for g_element in &self.g {
+-            writer.write_all(g_element.to_bytes().as_ref())?;
+-        }
+-        for g_lagrange_element in &self.g_lagrange {
+-            writer.write_all(g_lagrange_element.to_bytes().as_ref())?;
++        for generators in [&self.g, &self.g_lagrange] {
++            generators.for_each_chunk(0..generators.len(), |points| {
++                points
++                    .iter()
++                    .try_for_each(|point| writer.write_all(point.to_bytes().as_ref()))
++            })?;
+         }
+         writer.write_all(self.w.to_bytes().as_ref())?;
+         writer.write_all(self.u.to_bytes().as_ref())?;
+@@ -182,14 +167,35 @@ impl<C: CurveAffine> Params<C> {
+ 
+     /// Reads params from a buffer.
+     pub fn read<R: io::Read>(reader: &mut R) -> io::Result<Self> {
++        Self::read_with(reader, |reader, n| {
++            let points = (0..n).map(|_| C::read(reader)).collect::<Result<_, _>>()?;
++            Ok(Generators::Resident(points))
++        })
++    }
++
++    /// snark-stream: [`Self::read`], but with the generators in scratch files in
++    /// `scratch`, from where every commitment reads them a chunk at a time. They are never
++    /// all in RAM.
++    ///
++    /// Commitments panic if such a file cannot be read back.
++    pub fn read_to_disk<R: io::Read>(reader: &mut R, scratch: &Path) -> io::Result<Self> {
++        Self::read_with(reader, |reader, n| {
++            Generators::spill(n, scratch, || C::read(reader))
++        })
++    }
++
++    fn read_with<R: io::Read>(
++        reader: &mut R,
++        mut generators: impl FnMut(&mut R, usize) -> io::Result<Generators<C>>,
++    ) -> io::Result<Self> {
+         let mut k = [0u8; 4];
+         reader.read_exact(&mut k[..])?;
+         let k = u32::from_le_bytes(k);
+ 
+         let n: u64 = 1 << k;
+ 
+-        let g: Vec<_> = (0..n).map(|_| C::read(reader)).collect::<Result<_, _>>()?;
+-        let g_lagrange: Vec<_> = (0..n).map(|_| C::read(reader)).collect::<Result<_, _>>()?;
++        let g = generators(reader, n as usize)?;
++        let g_lagrange = generators(reader, n as usize)?;
+ 
+         let w = C::read(reader)?;
+         let u = C::read(reader)?;
+diff --git a/halo2_proofs/src/poly/commitment/generators.rs b/halo2_proofs/src/poly/commitment/generators.rs
+new file mode 100644
+index 0000000..0df1006
+--- /dev/null
++++ b/halo2_proofs/src/poly/commitment/generators.rs
+@@ -0,0 +1,237 @@
++//! snark-stream: the generators of the commitment scheme, in RAM or in a scratch file.
++
++use std::fs::File;
++use std::io;
++use std::ops::Range;
++use std::os::unix::fs::FileExt;
++use std::path::Path;
++use std::sync::Arc;
++
++use ff::{Field, PrimeField};
++use group::Curve;
++
++use crate::arithmetic::{parallelize, Coordinates, CurveAffine, Multiexp};
++use crate::poly::column::{scratch_file, write_back_at};
++
++/// Points handled at once: 1 MiB of them on disk.
++const CHUNK: usize = 1 << 14;
++
++/// Points in RAM, or in a file as their two coordinates. The identity, which has none, is
++/// two zeros there; that is not a point of either curve.
++#[derive(Clone, Debug)]
++pub(crate) enum Generators<C: CurveAffine> {
++    Resident(Vec<C>),
++    Spilled { file: Arc<File>, len: usize },
++}
++
++fn width<C: CurveAffine>() -> usize {
++    <C::Base as PrimeField>::Repr::default().as_ref().len()
++}
++
++impl<C: CurveAffine> Generators<C> {
++    pub(crate) fn len(&self) -> usize {
++        match self {
++            Generators::Resident(points) => points.len(),
++            Generators::Spilled { len, .. } => *len,
++        }
++    }
++
++    /// Write `len` points to a scratch file in `dir`, asking for one after the other.
++    pub(crate) fn spill(
++        len: usize,
++        dir: &Path,
++        mut next: impl FnMut() -> io::Result<C>,
++    ) -> io::Result<Self> {
++        let file = scratch_file(dir)?;
++        let width = width::<C>();
++        let mut buf = vec![0u8; CHUNK.min(len) * 2 * width];
++        for start in (0..len).step_by(CHUNK) {
++            let bytes = &mut buf[..CHUNK.min(len - start) * 2 * width];
++            for record in bytes.chunks_exact_mut(2 * width) {
++                let coordinates = Option::from(next()?.coordinates());
++                let (x, y) = coordinates
++                    .map_or((C::Base::ZERO, C::Base::ZERO), |c: Coordinates<C>| {
++                        (*c.x(), *c.y())
++                    });
++                record[..width].copy_from_slice(x.to_repr().as_ref());
++                record[width..].copy_from_slice(y.to_repr().as_ref());
++            }
++            write_back_at(&file, bytes, (start * 2 * width) as u64)?;
++        }
++        Ok(Generators::Spilled {
++            file: Arc::new(file),
++            len,
++        })
++    }
++
++    /// Calls `f` with the points of `range`, as many at a time as are worth having in RAM.
++    pub(crate) fn for_each_chunk<E: From<io::Error>>(
++        &self,
++        range: Range<usize>,
++        mut f: impl FnMut(&[C]) -> Result<(), E>,
++    ) -> Result<(), E> {
++        assert!(range.end <= self.len());
++        let file = match self {
++            Generators::Resident(points) => return f(&points[range]),
++            Generators::Spilled { file, .. } => file,
++        };
++        let width = width::<C>();
++        let mut buf = vec![0u8; CHUNK.min(range.len()) * 2 * width];
++        let mut points = vec![C::identity(); CHUNK.min(range.len())];
++        for start in range.clone().step_by(CHUNK) {
++            let count = CHUNK.min(range.end - start);
++            let (bytes, points) = (&mut buf[..count * 2 * width], &mut points[..count]);
++            file.read_exact_at(bytes, (start * 2 * width) as u64)?;
++            let bytes = &*bytes;
++            parallelize(points, |points, start| {
++                let records = bytes[start * 2 * width..].chunks_exact(2 * width);
++                for (point, record) in points.iter_mut().zip(records) {
++                    *point = decode(record).expect("a scratch file holds what was written to it");
++                }
++            });
++            f(points)?;
++        }
++        Ok(())
++    }
++
++    /// All the points, in RAM.
++    pub(crate) fn to_vec(&self) -> Vec<C> {
++        self.range_to_vec(0..self.len())
++    }
++
++    fn range_to_vec(&self, range: Range<usize>) -> Vec<C> {
++        let mut all = Vec::with_capacity(range.len());
++        self.for_each_chunk(range, |points| {
++            all.extend_from_slice(points);
++            Ok::<_, io::Error>(())
++        })
++        .expect("cannot read back a scratch file");
++        all
++    }
++
++    /// The inner product of `coeffs` and the points of `range`.
++    pub(crate) fn multiexp(&self, coeffs: &[C::Scalar], range: Range<usize>) -> C::Curve {
++        assert_eq!(coeffs.len(), range.len());
++        let mut sum = Multiexp::new(coeffs.len());
++        let mut done = 0;
++        self.for_each_chunk(range, |points| {
++            sum.add(&coeffs[done..][..points.len()], points);
++            done += points.len();
++            Ok::<_, io::Error>(())
++        })
++        .expect("cannot read back a scratch file");
++        sum.finish()
++    }
++
++    /// The first half of the points plus `challenge` times the second half.
++    pub(crate) fn collapse(&self, challenge: C::Scalar) -> Self {
++        let half = self.len() / 2;
++        let mut lo = self.range_to_vec(0..half);
++        let mut done = 0;
++        self.for_each_chunk(half..self.len(), |hi| {
++            collapse(&mut lo[done..][..hi.len()], hi, challenge);
++            done += hi.len();
++            Ok::<_, io::Error>(())
++        })
++        .expect("cannot read back a scratch file");
++        Generators::Resident(lo)
++    }
++
++    /// The same as [`Self::collapse`], reusing the memory of points that are in RAM.
++    pub(crate) fn into_collapsed(self, challenge: C::Scalar) -> Self {
++        match self {
++            Generators::Resident(mut points) => {
++                let half = points.len() / 2;
++                let (lo, hi) = points.split_at_mut(half);
++                collapse(lo, hi, challenge);
++                points.truncate(half);
++                Generators::Resident(points)
++            }
++            spilled => spilled.collapse(challenge),
++        }
++    }
++}
++
++fn collapse<C: CurveAffine>(lo: &mut [C], hi: &[C], challenge: C::Scalar) {
++    // Sharing an inversion between more points than this gains nothing, and the points in
++    // projective coordinates take memory.
++    const BATCH: usize = 1 << 10;
++    parallelize(lo, |lo, start| {
++        let mut sums = Vec::with_capacity(BATCH.min(lo.len()));
++        for (lo, hi) in lo.chunks_mut(BATCH).zip(hi[start..].chunks(BATCH)) {
++            sums.clear();
++            sums.extend(
++                lo.iter()
++                    .zip(hi)
++                    .map(|(lo, hi)| lo.to_curve() + &(*hi * challenge)),
++            );
++            C::Curve::batch_normalize(&sums, lo);
++        }
++    });
++}
++
++fn decode<C: CurveAffine>(record: &[u8]) -> Option<C> {
++    let coordinate = |bytes: &[u8]| {
++        let mut repr = <C::Base as PrimeField>::Repr::default();
++        repr.as_mut().copy_from_slice(bytes);
++        Option::<C::Base>::from(C::Base::from_repr(repr))
++    };
++    let (x, y) = record.split_at(record.len() / 2);
++    let (x, y) = (coordinate(x)?, coordinate(y)?);
++    if x.is_zero_vartime() && y.is_zero_vartime() {
++        return Some(C::identity());
++    }
++    C::from_xy(x, y).into()
++}
++
++#[cfg(test)]
++mod tests {
++    use std::io;
++
++    use ff::Field;
++    use group::{prime::PrimeCurveAffine, Curve, Group};
++    use pasta_curves::{Eq, EqAffine, Fp};
++    use rand_core::OsRng;
++
++    use super::{Generators, CHUNK};
++    use crate::arithmetic::best_multiexp;
++
++    #[test]
++    fn same_on_disk() {
++        // Distinct points spanning several chunks, with an identity among them.
++        let len = 2 * CHUNK + 10;
++        let step = Eq::random(OsRng);
++        let mut cur = Eq::random(OsRng);
++        let projective: Vec<_> = (0..len)
++            .map(|_| {
++                cur += step;
++                cur
++            })
++            .collect();
++        let mut points = vec![EqAffine::identity(); len];
++        Eq::batch_normalize(&projective, &mut points);
++        points[CHUNK + 3] = EqAffine::identity();
++
++        let mut iter = points.iter();
++        let next = || -> io::Result<EqAffine> { Ok(*iter.next().unwrap()) };
++        let spilled = Generators::spill(len, &std::env::temp_dir(), next).unwrap();
++        let resident = Generators::Resident(points.clone());
++        assert_eq!(spilled.to_vec(), points);
++
++        let coeffs: Vec<_> = (0..len).map(|_| Fp::random(OsRng)).collect();
++        for (start, end) in [(0, len), (5, 6), (7, CHUNK + 9), (len / 2, len)] {
++            let coeffs = &coeffs[start..end];
++            let expected = best_multiexp(coeffs, &points[start..end]);
++            assert_eq!(resident.multiexp(coeffs, start..end), expected);
++            assert_eq!(spilled.multiexp(coeffs, start..end), expected);
++        }
++
++        let challenge = Fp::random(OsRng);
++        let expected: Vec<_> = (0..len / 2)
++            .map(|i| (points[i] + points[len / 2 + i] * challenge).to_affine())
++            .collect();
++        assert_eq!(spilled.collapse(challenge).to_vec(), expected);
++        assert_eq!(resident.collapse(challenge).to_vec(), expected);
++        assert_eq!(resident.into_collapsed(challenge).to_vec(), expected);
++    }
++}
+diff --git a/halo2_proofs/src/poly/commitment/msm.rs b/halo2_proofs/src/poly/commitment/msm.rs
+index 71b50d9..db76392 100644
+--- a/halo2_proofs/src/poly/commitment/msm.rs
++++ b/halo2_proofs/src/poly/commitment/msm.rs
+@@ -135,8 +135,7 @@ impl<'a, C: CurveAffine> MSM<'a, C> {
+ 
+     /// Perform multiexp and check that it results in zero
+     pub fn eval(self) -> bool {
+-        let len = self.g_scalars.as_ref().map(|v| v.len()).unwrap_or(0)
+-            + self.w_scalar.map(|_| 1).unwrap_or(0)
++        let len = self.w_scalar.map(|_| 1).unwrap_or(0)
+             + self.u_scalar.map(|_| 1).unwrap_or(0)
+             + self.other.len();
+         let mut scalars: Vec<C::Scalar> = Vec::with_capacity(len);
+@@ -159,14 +158,14 @@ impl<'a, C: CurveAffine> MSM<'a, C> {
+             bases.push(self.params.u);
+         }
+ 
++        assert_eq!(scalars.len(), len);
++
++        let mut sum = best_multiexp(&scalars, &bases);
+         if let Some(g_scalars) = &self.g_scalars {
+-            scalars.extend(g_scalars);
+-            bases.extend(self.params.g.iter());
++            sum += self.params.g.multiexp(g_scalars, 0..self.params.g.len());
+         }
+ 
+-        assert_eq!(scalars.len(), len);
+-
+-        bool::from(best_multiexp(&scalars, &bases).is_identity())
++        bool::from(sum.is_identity())
+     }
+ }
+ 
 diff --git a/halo2_proofs/src/poly/commitment/prover.rs b/halo2_proofs/src/poly/commitment/prover.rs
-index 6ded02b..16a2fd0 100644
+index 6ded02b..e1cae92 100644
 --- a/halo2_proofs/src/poly/commitment/prover.rs
 +++ b/halo2_proofs/src/poly/commitment/prover.rs
-@@ -9,7 +9,7 @@ use crate::arithmetic::{
+@@ -3,13 +3,11 @@ use rand_core::RngCore;
+ 
+ use super::super::{Coeff, Polynomial};
+ use super::{Blind, Params};
+-use crate::arithmetic::{
+-    best_multiexp, compute_inner_product, eval_polynomial, parallelize, CurveAffine,
+-};
++use crate::arithmetic::{best_multiexp, compute_inner_product, eval_polynomial, CurveAffine};
  use crate::transcript::{EncodedChallenge, TranscriptWrite};
  
  use group::Curve;
@@ -2320,7 +3116,7 @@ index 6ded02b..16a2fd0 100644
  
  /// Create a polynomial commitment opening proof for the polynomial defined
  /// by the coefficients `px`, the blinding factor `blind` used for the
-@@ -92,9 +92,10 @@ pub fn create_proof<
+@@ -92,9 +90,10 @@ pub fn create_proof<
          }
      }
  
@@ -2328,60 +3124,110 @@ index 6ded02b..16a2fd0 100644
 -    // this vector into smaller and smaller vectors until it is of length 1.
 -    let mut g_prime = params.g.clone();
 +    // The vector `G'`. We'll be progressively collapsing this vector into smaller and
-+    // smaller vectors until it is of length 1. It starts as the URS, so copy no more than
-+    // the half that is left after the first round.
-+    let mut g_prime = Cow::Borrowed(&params.g[..]);
++    // smaller vectors until it is of length 1. It starts as the URS, so have no more in RAM
++    // than the half that is left after the first round.
++    let mut g_prime = Cow::Borrowed(&params.g);
  
      // Perform the inner product argument, round by round.
      for j in 0..params.k {
-@@ -133,8 +134,19 @@ pub fn create_proof<
+@@ -104,8 +103,8 @@ pub fn create_proof<
+         //
+         // TODO: If we modify multiexp to take "extra" bases, we could speed
+         // this piece up a bit by combining the multiexps.
+-        let l_j = best_multiexp(&p_prime[half..], &g_prime[0..half]);
+-        let r_j = best_multiexp(&p_prime[0..half], &g_prime[half..]);
++        let l_j = g_prime.multiexp(&p_prime[half..], 0..half);
++        let r_j = g_prime.multiexp(&p_prime[0..half], half..2 * half);
+         let value_l_j = compute_inner_product(&p_prime[half..], &b[0..half]);
+         let value_r_j = compute_inner_product(&p_prime[0..half], &b[half..]);
+         let l_j_randomness = C::Scalar::random(&mut rng);
+@@ -133,8 +132,10 @@ pub fn create_proof<
          b.truncate(half);
  
          // Collapse `G'`
 -        parallel_generator_collapse(&mut g_prime, u_j);
 -        g_prime.truncate(half);
 +        g_prime = Cow::Owned(match g_prime {
-+            Cow::Borrowed(g) => {
-+                let mut lo = g[..half].to_vec();
-+                parallel_generator_collapse(&mut lo, &g[half..], u_j);
-+                lo
-+            }
-+            Cow::Owned(mut g) => {
-+                let (lo, hi) = g.split_at_mut(half);
-+                parallel_generator_collapse(lo, hi, u_j);
-+                g.truncate(half);
-+                g
-+            }
++            Cow::Borrowed(g) => g.collapse(u_j),
++            Cow::Owned(g) => g.into_collapsed(u_j),
 +        });
  
          // Update randomness (the synthetic blinding factor at the end)
          f += &(l_j_randomness * &u_j_inv);
-@@ -151,10 +163,7 @@ pub fn create_proof<
+@@ -150,17 +151,3 @@ pub fn create_proof<
+ 
      Ok(())
  }
- 
+-
 -fn parallel_generator_collapse<C: CurveAffine>(g: &mut [C], challenge: C::Scalar) {
 -    let len = g.len() / 2;
 -    let (g_lo, g_hi) = g.split_at_mut(len);
 -
-+fn parallel_generator_collapse<C: CurveAffine>(g_lo: &mut [C], g_hi: &[C], challenge: C::Scalar) {
-     parallelize(g_lo, |g_lo, start| {
-         let g_hi = &g_hi[start..];
-         let mut tmp = Vec::with_capacity(g_lo.len());
+-    parallelize(g_lo, |g_lo, start| {
+-        let g_hi = &g_hi[start..];
+-        let mut tmp = Vec::with_capacity(g_lo.len());
+-        for (g_lo, g_hi) in g_lo.iter().zip(g_hi.iter()) {
+-            tmp.push(g_lo.to_curve() + &(*g_hi * challenge));
+-        }
+-        C::Curve::batch_normalize(&tmp, g_lo);
+-    });
+-}
+diff --git a/halo2_proofs/src/poly/commitment/verifier.rs b/halo2_proofs/src/poly/commitment/verifier.rs
+index 07d6c13..c257f76 100644
+--- a/halo2_proofs/src/poly/commitment/verifier.rs
++++ b/halo2_proofs/src/poly/commitment/verifier.rs
+@@ -7,7 +7,7 @@ use super::super::Error;
+ use super::{Params, MSM};
+ use crate::transcript::{EncodedChallenge, TranscriptRead};
+ 
+-use crate::arithmetic::{best_multiexp, CurveAffine};
++use crate::arithmetic::CurveAffine;
+ 
+ /// A guard returned by the verifier
+ #[derive(Debug, Clone)]
+@@ -56,7 +56,8 @@ impl<'a, C: CurveAffine, E: EncodedChallenge<C>> Guard<'a, C, E> {
+     pub fn compute_g(&self) -> C {
+         let s = compute_s(&self.u, C::Scalar::ONE);
+ 
+-        best_multiexp(&s, &self.msm.params.g).to_affine()
++        let g = &self.msm.params.g;
++        g.multiexp(&s, 0..g.len()).to_affine()
+     }
+ }
+ 
 diff --git a/halo2_proofs/src/poly/domain.rs b/halo2_proofs/src/poly/domain.rs
-index bf03c1c..dbd97e7 100644
+index bf03c1c..3fe4084 100644
 --- a/halo2_proofs/src/poly/domain.rs
 +++ b/halo2_proofs/src/poly/domain.rs
-@@ -2,7 +2,7 @@
+@@ -1,10 +1,7 @@
+ //! Contains utilities for performing polynomial arithmetic over an evaluation
  //! domain that is of a suitable size for the application.
  
- use crate::{
+-use crate::{
 -    arithmetic::{best_fft, parallelize},
-+    arithmetic::{best_fft, lagrange_interpolate, parallelize},
-     plonk::Assigned,
- };
+-    plonk::Assigned,
+-};
++use crate::arithmetic::{best_fft, lagrange_interpolate, parallelize};
  
-@@ -382,6 +382,74 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
+ use super::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation};
+ 
+@@ -185,15 +182,6 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
+         }
+     }
+ 
+-    /// Returns an empty (zero) polynomial in the Lagrange coefficient basis, with
+-    /// deferred inversions.
+-    pub(crate) fn empty_lagrange_assigned(&self) -> Polynomial<Assigned<F>, LagrangeCoeff> {
+-        Polynomial {
+-            values: vec![F::ZERO.into(); self.n as usize],
+-            _marker: PhantomData,
+-        }
+-    }
+-
+     /// Returns a constant polynomial in the Lagrange coefficient basis
+     pub fn constant_lagrange(&self, scalar: F) -> Polynomial<F, LagrangeCoeff> {
+         Polynomial {
+@@ -382,6 +370,74 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
          });
      }
  
@@ -3027,7 +3873,7 @@ index b62cbee..8812b37 100644
 +    }
 +}
 diff --git a/halo2_proofs/tests/plonk_api.rs b/halo2_proofs/tests/plonk_api.rs
-index fa1ffba..fdab416 100644
+index fa1ffba..45f6402 100644
 --- a/halo2_proofs/tests/plonk_api.rs
 +++ b/halo2_proofs/tests/plonk_api.rs
 @@ -8,15 +8,36 @@ use halo2_proofs::circuit::{Cell, Layouter, SimpleFloorPlanner, Value};
@@ -3070,24 +3916,24 @@ index fa1ffba..fdab416 100644
  #[test]
  fn plonk_api() {
      const K: u32 = 5;
-@@ -426,7 +447,30 @@ fn plonk_api() {
+@@ -426,7 +447,49 @@ fn plonk_api() {
  
      // Initialize the proving key
      let vk = keygen_vk(&params, &empty_circuit).expect("keygen_vk should not fail");
 -    let pk = keygen_pk(&params, vk, &empty_circuit).expect("keygen_pk should not fail");
 +    let pk = keygen_pk(&params, vk.clone(), &empty_circuit).expect("keygen_pk should not fail");
 +
-+    // snark-stream: a key with its cosets on disk gives the same proof.
++    // snark-stream: a key and parameters on disk give the same proof, and verify it.
 +    {
 +        let dir = std::env::temp_dir();
 +        let pk_on_disk = keygen_pk_to_disk(&params, vk, &empty_circuit, &dir)
 +            .expect("keygen_pk_to_disk should not fail");
-+        let prove = |pk| {
++        let prove = |params: &Params<EqAffine>, pk| {
 +            let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
 +            let circuits = [circuit.clone(), circuit.clone()];
 +            let instances: [&[&[Fp]]; 2] = [&[&[instance]], &[&[instance]]];
 +            create_proof(
-+                &params,
++                params,
 +                pk,
 +                &circuits,
 +                &instances,
@@ -3097,7 +3943,26 @@ index fa1ffba..fdab416 100644
 +            .expect("proof generation should not fail");
 +            transcript.finalize()
 +        };
-+        assert_eq!(prove(&pk), prove(&pk_on_disk));
++        let mut bytes = vec![];
++        params.write(&mut bytes).unwrap();
++        let params_on_disk = Params::<EqAffine>::read_to_disk(&mut &bytes[..], &dir).unwrap();
++        let mut bytes_from_disk = vec![];
++        params_on_disk.write(&mut bytes_from_disk).unwrap();
++        assert!(bytes == bytes_from_disk);
++
++        let proof = prove(&params_on_disk, &pk_on_disk);
++        assert_eq!(prove(&params, &pk), proof);
++        assert_eq!(prove(&params_on_disk, &pk), proof);
++        assert_eq!(prove(&params, &pk_on_disk), proof);
++        let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&proof[..]);
++        assert!(verify_proof(
++            &params_on_disk,
++            pk.get_vk(),
++            SingleVerifier::new(&params_on_disk),
++            &[&[&[instance]], &[&[instance]]],
++            &mut transcript,
++        )
++        .is_ok());
 +    }
  
      let pubinputs = vec![instance];

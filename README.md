@@ -216,14 +216,16 @@ generation and one proof of an add/multiply chain, in one process:
 
 | rows | upstream | now, in RAM | now, on disk | on disk, under a limit |
 |---|---|---|---|---|
-| 2^17 | 547 MB, 18 s | 340 MB, 20 s | 62 MB, 20 s | 64 MB: 20 s |
-| 2^18 | 1093 MB, 26 s | 687 MB, 32 s | 121 MB, 35 s | 128 MB: 35 s |
-| 2^19 | 2182 MB, 49 s | 1334 MB, 49 s | 238 MB, 50 s | 256 MB: 50 s |
+| 2^17 | 547 MB, 18 s | 343 MB, 19 s | 42 MB, 20 s | 48 MB: 21 s |
+| 2^18 | 1093 MB, 26 s | 676 MB, 32 s | 68 MB, 36 s | 80 MB: 37 s |
+| 2^19 | 2182 MB, 49 s | 1330 MB, 44 s | 124 MB, 51 s | 128 MB: 54 s |
+| 2^20 | not measured | 2554 MB, 83 s | 228 MB, 98 s | 256 MB: 100 s |
 
 Peak RSS and time of single runs on GitHub's Linux runners. The upstream column is from an
 earlier run on other machines, so compare its memory rather than its time; making the IPA
-parameters is not included. Still in RAM are the generators (64 MB at 2^19) and the witness
-while the circuit fills it in.
+parameters is not included. `Params::read_to_disk` leaves the generators on disk as well,
+for commitments to read a chunk at a time. What still grows with the circuit is the witness
+while the circuit fills it in, and the few polynomials being worked on.
 
 The proofs are identical, also for a circuit with custom gates, copy constraints and
 lookups, which the test suite proves both ways. The fork is vendored at `halo2-zcash/`;

@@ -71,7 +71,7 @@ impl<C: CurveAffine> Buckets<C> {
         }
     }
 
-    fn sum(&mut self, coeffs: &[C::Scalar], bases: &[C], i: usize) -> C::Curve {
+    fn fill(&mut self, coeffs: &[C::Scalar], bases: &[C], i: usize) {
         // get segmentation and add coeff to buckets content
         for (coeff, base) in coeffs.iter().zip(bases.iter()) {
             let seg = self.get_at::<C::Scalar>(i, &coeff.to_repr());
@@ -79,6 +79,9 @@ impl<C: CurveAffine> Buckets<C> {
                 self.coeffs[seg - 1].add_assign(base);
             }
         }
+    }
+
+    fn sum(&self) -> C::Curve {
         // Summation by parts
         // e.g. 3a + 2b + 1c = a +
         //                    (a) + b +
@@ -141,41 +144,75 @@ pub fn small_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::C
 ///
 /// This will use multithreading if beneficial.
 pub fn best_multiexp<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Curve {
-    assert_eq!(coeffs.len(), bases.len());
+    let mut sum = Multiexp::new(bases.len());
+    sum.add(coeffs, bases);
+    sum.finish()
+}
 
-    let c = if bases.len() < 4 {
-        1
-    } else if bases.len() < 32 {
-        3
-    } else {
-        (f64::from(bases.len() as u32)).ln().ceil() as usize
-    };
+/// snark-stream: a multi-exponentiation that is given its terms in parts.
+pub(crate) struct Multiexp<C: CurveAffine> {
+    c: usize,
+    multi_buckets: Vec<Buckets<C>>,
+    parallel: bool,
+}
 
-    let mut multi_buckets: Vec<Buckets<C>> = vec![Buckets::new(c); (256 / c) + 1];
-    let num_threads = multicore::current_num_threads();
-    if coeffs.len() > num_threads {
-        multi_buckets
-            .par_iter_mut()
-            .enumerate()
-            .rev()
-            .map(|(i, buckets)| {
-                let mut acc = buckets.sum(coeffs, bases, i);
-                (0..c * i).for_each(|_| acc = acc.double());
-                acc
-            })
-            .the_best_reduce(C::Curve::identity, |a, b| a + b)
-            .expect("multi_buckets always contains at least 1 bucket")
-    } else {
-        multi_buckets
-            .iter_mut()
-            .enumerate()
-            .rev()
-            .map(|(i, buckets)| buckets.sum(coeffs, bases, i))
-            .fold(C::Curve::identity(), |mut sum, bucket| {
-                // restore original evaluation point
-                (0..c).for_each(|_| sum = sum.double());
-                sum + bucket
-            })
+impl<C: CurveAffine> Multiexp<C> {
+    /// For `len` terms in all.
+    pub(crate) fn new(len: usize) -> Self {
+        let c = if len < 4 {
+            1
+        } else if len < 32 {
+            3
+        } else {
+            (f64::from(len as u32)).ln().ceil() as usize
+        };
+
+        Multiexp {
+            c,
+            multi_buckets: vec![Buckets::new(c); (256 / c) + 1],
+            parallel: len > multicore::current_num_threads(),
+        }
+    }
+
+    pub(crate) fn add(&mut self, coeffs: &[C::Scalar], bases: &[C]) {
+        assert_eq!(coeffs.len(), bases.len());
+
+        if self.parallel {
+            self.multi_buckets
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, buckets)| buckets.fill(coeffs, bases, i));
+        } else {
+            for (i, buckets) in self.multi_buckets.iter_mut().enumerate() {
+                buckets.fill(coeffs, bases, i);
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> C::Curve {
+        let c = self.c;
+        if self.parallel {
+            self.multi_buckets
+                .par_iter_mut()
+                .enumerate()
+                .rev()
+                .map(|(i, buckets)| {
+                    let mut acc = buckets.sum();
+                    (0..c * i).for_each(|_| acc = acc.double());
+                    acc
+                })
+                .the_best_reduce(C::Curve::identity, |a, b| a + b)
+                .expect("multi_buckets always contains at least 1 bucket")
+        } else {
+            self.multi_buckets.iter().rev().map(Buckets::sum).fold(
+                C::Curve::identity(),
+                |mut sum, bucket| {
+                    // restore original evaluation point
+                    (0..c).for_each(|_| sum = sum.double());
+                    sum + bucket
+                },
+            )
+        }
     }
 }
 

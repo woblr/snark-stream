@@ -10,15 +10,15 @@ use super::{
         Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner, Instance,
         Selector,
     },
-    permutation, Assigned, Error, LagrangeCoeff, Polynomial, ProvingKey, VerifyingKey,
+    permutation, Assigned, Error, ProvingKey, VerifyingKey,
 };
 use crate::{
     arithmetic::CurveAffine,
     circuit::Value,
     poly::{
-        self, batch_invert_assigned,
+        self,
         commitment::{Blind, Params},
-        EvaluationDomain,
+        AssignedColumn, EvaluationDomain,
     },
 };
 
@@ -47,7 +47,7 @@ where
 #[derive(Debug)]
 struct Assembly<F: Field> {
     k: u32,
-    fixed: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
+    fixed: Vec<AssignedColumn<F>>,
     permutation: permutation::keygen::Assembly,
     selectors: Vec<Vec<bool>>,
     // A range of available rows for assignment and copies.
@@ -125,11 +125,11 @@ impl<F: Field> Assignment<F> for Assembly<F> {
             return Err(Error::not_enough_rows_available(self.k));
         }
 
-        *self
-            .fixed
+        let value = to().into_field().assign()?;
+        self.fixed
             .get_mut(column.index())
-            .and_then(|v| v.get_mut(row))
-            .ok_or(Error::BoundsFailure)? = to().into_field().assign()?;
+            .and_then(|v| v.set(row, value))
+            .ok_or(Error::BoundsFailure)?;
 
         Ok(())
     }
@@ -166,7 +166,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
 
         let filler = to.assign()?;
         for row in self.usable_rows.clone().skip(from_row) {
-            col[row] = filler;
+            col.set(row, filler).ok_or(Error::BoundsFailure)?;
         }
 
         Ok(())
@@ -203,7 +203,7 @@ where
 
     let mut assembly: Assembly<C::Scalar> = Assembly {
         k: params.k,
-        fixed: vec![domain.empty_lagrange_assigned(); cs.num_fixed_columns],
+        fixed: vec![AssignedColumn::new(params.n as usize); cs.num_fixed_columns],
         permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
         selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
         usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
@@ -218,7 +218,10 @@ where
         cs.constants.clone(),
     )?;
 
-    let mut fixed_commitments: Vec<_> = batch_invert_assigned(assembly.fixed)
+    let mut fixed_commitments: Vec<_> = assembly
+        .fixed
+        .into_iter()
+        .map(AssignedColumn::invert)
         .map(|poly| params.commit_lagrange(&poly, Blind::default()).to_affine())
         .collect();
     let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
@@ -287,7 +290,7 @@ where
 
     let mut assembly: Assembly<C::Scalar> = Assembly {
         k: params.k,
-        fixed: vec![vk.domain.empty_lagrange_assigned(); cs.num_fixed_columns],
+        fixed: vec![AssignedColumn::new(params.n as usize); cs.num_fixed_columns],
         permutation: permutation::keygen::Assembly::new(params.n as usize, &cs.permutation),
         selectors: vec![vec![false; params.n as usize]; cs.num_selectors],
         usable_rows: 0..params.n as usize - (cs.blinding_factors() + 1),
@@ -303,7 +306,10 @@ where
     )?;
 
     let store = |poly| poly::Column::store(poly, scratch);
-    let mut fixed_values = batch_invert_assigned(assembly.fixed)
+    let mut fixed_values = assembly
+        .fixed
+        .into_iter()
+        .map(AssignedColumn::invert)
         .map(store)
         .collect::<Result<Vec<_>, _>>()?;
     let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);

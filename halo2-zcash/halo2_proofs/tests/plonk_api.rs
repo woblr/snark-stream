@@ -449,17 +449,17 @@ fn plonk_api() {
     let vk = keygen_vk(&params, &empty_circuit).expect("keygen_vk should not fail");
     let pk = keygen_pk(&params, vk.clone(), &empty_circuit).expect("keygen_pk should not fail");
 
-    // snark-stream: a key with its cosets on disk gives the same proof.
+    // snark-stream: a key and parameters on disk give the same proof, and verify it.
     {
         let dir = std::env::temp_dir();
         let pk_on_disk = keygen_pk_to_disk(&params, vk, &empty_circuit, &dir)
             .expect("keygen_pk_to_disk should not fail");
-        let prove = |pk| {
+        let prove = |params: &Params<EqAffine>, pk| {
             let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
             let circuits = [circuit.clone(), circuit.clone()];
             let instances: [&[&[Fp]]; 2] = [&[&[instance]], &[&[instance]]];
             create_proof(
-                &params,
+                params,
                 pk,
                 &circuits,
                 &instances,
@@ -469,7 +469,26 @@ fn plonk_api() {
             .expect("proof generation should not fail");
             transcript.finalize()
         };
-        assert_eq!(prove(&pk), prove(&pk_on_disk));
+        let mut bytes = vec![];
+        params.write(&mut bytes).unwrap();
+        let params_on_disk = Params::<EqAffine>::read_to_disk(&mut &bytes[..], &dir).unwrap();
+        let mut bytes_from_disk = vec![];
+        params_on_disk.write(&mut bytes_from_disk).unwrap();
+        assert!(bytes == bytes_from_disk);
+
+        let proof = prove(&params_on_disk, &pk_on_disk);
+        assert_eq!(prove(&params, &pk), proof);
+        assert_eq!(prove(&params_on_disk, &pk), proof);
+        assert_eq!(prove(&params, &pk_on_disk), proof);
+        let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&proof[..]);
+        assert!(verify_proof(
+            &params_on_disk,
+            pk.get_vk(),
+            SingleVerifier::new(&params_on_disk),
+            &[&[&[instance]], &[&[instance]]],
+            &mut transcript,
+        )
+        .is_ok());
     }
 
     let pubinputs = vec![instance];
