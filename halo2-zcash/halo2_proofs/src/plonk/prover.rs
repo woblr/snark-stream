@@ -20,11 +20,11 @@ use crate::{
         self,
         commitment::{Blind, Params},
         multiopen::{self, ColumnQuery},
-        Coeff, LagrangeCoeff, Polynomial, Rotation,
+        Coeff, LagrangeCoeff, Rotation,
     },
 };
 use crate::{
-    poly::batch_invert_assigned,
+    poly::AssignedColumn,
     transcript::{EncodedChallenge, TranscriptWrite},
 };
 
@@ -127,7 +127,7 @@ pub fn create_proof<
         .map(|(circuit, instances)| -> Result<AdviceSingle<C>, Error> {
             struct WitnessCollection<'a, F: Field> {
                 k: u32,
-                pub advice: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
+                pub advice: Vec<AssignedColumn<F>>,
                 instances: &'a [&'a [F]],
                 usable_rows: RangeTo<usize>,
                 _marker: std::marker::PhantomData<F>,
@@ -194,11 +194,11 @@ pub fn create_proof<
                         return Err(Error::not_enough_rows_available(self.k));
                     }
 
-                    *self
-                        .advice
+                    let value = to().into_field().assign()?;
+                    self.advice
                         .get_mut(column.index())
-                        .and_then(|v| v.get_mut(row))
-                        .ok_or(Error::BoundsFailure)? = to().into_field().assign()?;
+                        .and_then(|v| v.set(row, value))
+                        .ok_or(Error::BoundsFailure)?;
 
                     Ok(())
                 }
@@ -259,7 +259,7 @@ pub fn create_proof<
 
             let mut witness = WitnessCollection {
                 k: params.k,
-                advice: vec![domain.empty_lagrange_assigned(); meta.num_advice_columns],
+                advice: vec![AssignedColumn::new(params.n as usize); meta.num_advice_columns],
                 instances,
                 // The prover will not be allowed to assign values to advice
                 // cells that exist within inactive rows, which include some
@@ -277,7 +277,10 @@ pub fn create_proof<
                 meta.constants.clone(),
             )?;
 
-            let advice = batch_invert_assigned(witness.advice)
+            let advice = witness
+                .advice
+                .into_iter()
+                .map(AssignedColumn::invert)
                 .map(|mut advice| {
                     // Add blinding factors to advice columns
                     for cell in &mut advice[unusable_rows_start..] {

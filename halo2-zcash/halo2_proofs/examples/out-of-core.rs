@@ -160,7 +160,13 @@ fn main() {
     let dir = args.get(4).map_or("/var/tmp", String::as_str);
 
     let mut file = BufReader::new(File::open(params).expect("open the params file"));
-    let params: Params<EqAffine> = Params::read(&mut file).expect("read the params file");
+    let params: Params<EqAffine> = if mode == "disk" {
+        Params::read_to_disk(&mut file, Path::new(dir))
+    } else {
+        Params::read(&mut file)
+    }
+    .expect("read the params file");
+    drop(file);
     let circuit = Chain {
         a: Value::known(Fp::from(7)),
         k,

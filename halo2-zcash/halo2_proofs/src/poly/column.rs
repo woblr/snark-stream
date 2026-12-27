@@ -211,7 +211,7 @@ fn read_into<F: PrimeField>(
 /// Open a new, private scratch file in `dir` that vanishes when it is closed: the
 /// name is unique, so provers sharing a directory cannot touch each other's data,
 /// and it is unlinked at once, so its space is reclaimed even after an OOM kill.
-fn scratch_file(dir: &Path) -> io::Result<File> {
+pub(super) fn scratch_file(dir: &Path) -> io::Result<File> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -237,7 +237,7 @@ fn scratch_file(dir: &Path) -> io::Result<File> {
 /// against a memory cgroup and cannot be reclaimed until written, so they can get a
 /// process killed that is itself using next to nothing. See `write_back_at` in
 /// `halo2-stream`, which this copies because it has to build with Rust 1.60.
-fn write_back_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+pub(super) fn write_back_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
     file.write_all_at(bytes, offset)?;
     #[cfg(target_os = "linux")]
     {

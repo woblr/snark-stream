@@ -134,37 +134,86 @@ impl<F, B> Polynomial<F, B> {
     }
 }
 
-pub(crate) fn batch_invert_assigned<F: Field>(
-    assigned: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
-) -> impl Iterator<Item = Polynomial<F, LagrangeCoeff>> {
-    // One at a time, so that a caller that puts them on disk has only one in RAM twice.
-    assigned.into_iter().map(|poly| {
-        let mut denominators: Vec<_> = poly.iter().map(|value| value.denominator()).collect();
+/// snark-stream: the cells of a column while they are being assigned. Most circuits use few
+/// fractions, so there is only room for denominators once a column has one; that takes less
+/// than half of what a vector of [`Assigned`] does.
+#[derive(Clone, Debug)]
+pub(crate) struct AssignedColumn<F: Field> {
+    numerators: Vec<F>,
+    /// Empty, or one for each numerator.
+    denominators: Vec<F>,
+}
+
+impl<F: Field> AssignedColumn<F> {
+    pub(crate) fn new(len: usize) -> Self {
+        AssignedColumn {
+            numerators: vec![F::ZERO; len],
+            denominators: vec![],
+        }
+    }
+
+    /// Returns `None` if there is no such row.
+    pub(crate) fn set(&mut self, row: usize, value: Assigned<F>) -> Option<()> {
+        *self.numerators.get_mut(row)? = value.numerator();
+        let denominator = value.denominator();
+        if denominator.is_some() && self.denominators.is_empty() {
+            self.denominators = vec![F::ONE; self.numerators.len()];
+        }
+        if let Some(old) = self.denominators.get_mut(row) {
+            *old = denominator.unwrap_or(F::ONE);
+        }
+        Some(())
+    }
+
+    /// Does the divisions, where dividing by zero gives zero.
+    pub(crate) fn invert(self) -> Polynomial<F, LagrangeCoeff> {
+        let AssignedColumn {
+            numerators: mut values,
+            mut denominators,
+        } = self;
         denominators
             .iter_mut()
             // If the denominator is trivial, we can skip it, reducing the
             // size of the batch inversion.
-            .filter_map(|d| d.as_mut())
+            .filter(|d| **d != F::ONE)
             .batch_invert();
-        poly.invert(denominators.into_iter().map(|d| d.unwrap_or(F::ONE)))
-    })
+        for (value, denominator) in values.iter_mut().zip(denominators) {
+            *value *= denominator;
+        }
+        Polynomial {
+            values,
+            _marker: PhantomData,
+        }
+    }
 }
 
-impl<F: Field> Polynomial<Assigned<F>, LagrangeCoeff> {
-    pub(crate) fn invert(
-        &self,
-        inv_denoms: impl ExactSizeIterator<Item = F>,
-    ) -> Polynomial<F, LagrangeCoeff> {
-        assert_eq!(inv_denoms.len(), self.values.len());
-        Polynomial {
-            values: self
-                .values
-                .iter()
-                .zip(inv_denoms)
-                .map(|(a, inv_den)| a.numerator() * inv_den)
-                .collect(),
-            _marker: self._marker,
-        }
+#[test]
+fn test_assigned_column() {
+    use crate::pasta::Fp;
+
+    let (two, six) = (Fp::from(2), Fp::from(6));
+    let mut column = AssignedColumn::new(6);
+    let rows = [
+        (0, Assigned::Trivial(two), two),
+        (1, Assigned::Rational(six, two), Fp::from(3)),
+        (2, Assigned::Rational(six, Fp::ZERO), Fp::ZERO),
+        (3, Assigned::Zero, Fp::ZERO),
+        (
+            4,
+            Assigned::Rational(two, six),
+            Fp::from(3).invert().unwrap(),
+        ),
+        // A later assignment replaces an earlier one, denominator included.
+        (4, Assigned::Trivial(six), six),
+    ];
+    for (row, value, _) in rows {
+        assert!(column.set(row, value).is_some());
+    }
+    assert!(column.set(6, Assigned::Zero).is_none());
+    let values = column.invert();
+    for row in 0..6 {
+        let last = rows.iter().rev().find(|(r, _, _)| *r == row);
+        assert_eq!(values[row], last.map_or(Fp::ZERO, |(_, _, value)| *value));
     }
 }
 

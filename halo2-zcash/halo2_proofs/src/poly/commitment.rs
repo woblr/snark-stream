@@ -4,13 +4,14 @@
 //! [halo]: https://eprint.iacr.org/2019/1021
 
 use super::{Coeff, LagrangeCoeff, Polynomial};
-use crate::arithmetic::{best_fft, best_multiexp, parallelize, CurveAffine, CurveExt};
+use crate::arithmetic::{best_fft, parallelize, CurveAffine, CurveExt};
 use crate::helpers::CurveRead;
 
 use ff::{Field, PrimeField};
 use group::{prime::PrimeCurveAffine, Curve, Group};
 use std::ops::{Add, AddAssign, Mul, MulAssign};
 
+mod generators;
 mod msm;
 mod prover;
 mod verifier;
@@ -19,15 +20,16 @@ pub use msm::MSM;
 pub use prover::create_proof;
 pub use verifier::{verify_proof, Accumulator, Guard};
 
-use std::io;
+use generators::Generators;
+use std::{io, path::Path};
 
 /// These are the public parameters for the polynomial commitment scheme.
 #[derive(Clone, Debug)]
 pub struct Params<C: CurveAffine> {
     pub(crate) k: u32,
     pub(crate) n: u64,
-    pub(crate) g: Vec<C>,
-    pub(crate) g_lagrange: Vec<C>,
+    pub(crate) g: Generators<C>,
+    pub(crate) g_lagrange: Generators<C>,
     pub(crate) w: C,
     pub(crate) u: C,
 }
@@ -106,8 +108,8 @@ impl<C: CurveAffine> Params<C> {
         Params {
             k,
             n,
-            g,
-            g_lagrange,
+            g: Generators::Resident(g),
+            g_lagrange: Generators::Resident(g_lagrange),
             w,
             u,
         }
@@ -117,7 +119,7 @@ impl<C: CurveAffine> Params<C> {
     /// slice of coefficients. The commitment will be blinded by the blinding
     /// factor `r`.
     pub fn commit(&self, poly: &Polynomial<C::Scalar, Coeff>, r: Blind<C::Scalar>) -> C::Curve {
-        best_multiexp::<C>(poly, &self.g) + self.w * r.0
+        self.g.multiexp(poly, 0..self.g.len()) + self.w * r.0
     }
 
     /// This commits to a polynomial using its evaluations over the $2^k$ size
@@ -128,7 +130,7 @@ impl<C: CurveAffine> Params<C> {
         poly: &Polynomial<C::Scalar, LagrangeCoeff>,
         r: Blind<C::Scalar>,
     ) -> C::Curve {
-        best_multiexp::<C>(poly, &self.g_lagrange) + self.w * r.0
+        self.g_lagrange.multiexp(poly, 0..self.g_lagrange.len()) + self.w * r.0
     }
 
     /// Generates an empty multiscalar multiplication struct using the
@@ -139,7 +141,7 @@ impl<C: CurveAffine> Params<C> {
 
     /// Getter for g generators
     pub fn get_g(&self) -> Vec<C> {
-        self.g.clone()
+        self.g.to_vec()
     }
 
     /// Get the circuit size parameter k
@@ -150,11 +152,12 @@ impl<C: CurveAffine> Params<C> {
     /// Writes params to a buffer.
     pub fn write<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
         writer.write_all(&self.k.to_le_bytes())?;
-        for g_element in &self.g {
-            writer.write_all(g_element.to_bytes().as_ref())?;
-        }
-        for g_lagrange_element in &self.g_lagrange {
-            writer.write_all(g_lagrange_element.to_bytes().as_ref())?;
+        for generators in [&self.g, &self.g_lagrange] {
+            generators.for_each_chunk(0..generators.len(), |points| {
+                points
+                    .iter()
+                    .try_for_each(|point| writer.write_all(point.to_bytes().as_ref()))
+            })?;
         }
         writer.write_all(self.w.to_bytes().as_ref())?;
         writer.write_all(self.u.to_bytes().as_ref())?;
@@ -164,14 +167,35 @@ impl<C: CurveAffine> Params<C> {
 
     /// Reads params from a buffer.
     pub fn read<R: io::Read>(reader: &mut R) -> io::Result<Self> {
+        Self::read_with(reader, |reader, n| {
+            let points = (0..n).map(|_| C::read(reader)).collect::<Result<_, _>>()?;
+            Ok(Generators::Resident(points))
+        })
+    }
+
+    /// snark-stream: [`Self::read`], but with the generators in scratch files in
+    /// `scratch`, from where every commitment reads them a chunk at a time. They are never
+    /// all in RAM.
+    ///
+    /// Commitments panic if such a file cannot be read back.
+    pub fn read_to_disk<R: io::Read>(reader: &mut R, scratch: &Path) -> io::Result<Self> {
+        Self::read_with(reader, |reader, n| {
+            Generators::spill(n, scratch, || C::read(reader))
+        })
+    }
+
+    fn read_with<R: io::Read>(
+        reader: &mut R,
+        mut generators: impl FnMut(&mut R, usize) -> io::Result<Generators<C>>,
+    ) -> io::Result<Self> {
         let mut k = [0u8; 4];
         reader.read_exact(&mut k[..])?;
         let k = u32::from_le_bytes(k);
 
         let n: u64 = 1 << k;
 
-        let g: Vec<_> = (0..n).map(|_| C::read(reader)).collect::<Result<_, _>>()?;
-        let g_lagrange: Vec<_> = (0..n).map(|_| C::read(reader)).collect::<Result<_, _>>()?;
+        let g = generators(reader, n as usize)?;
+        let g_lagrange = generators(reader, n as usize)?;
 
         let w = C::read(reader)?;
         let u = C::read(reader)?;
