@@ -2,7 +2,7 @@
 //! domain that is of a suitable size for the application.
 
 use crate::{
-    arithmetic::{best_fft, parallelize},
+    arithmetic::{best_fft, lagrange_interpolate, parallelize},
     plonk::Assigned,
 };
 
@@ -378,6 +378,69 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
             for a in a {
                 // Finish iFFT
                 *a *= &divisor;
+            }
+        });
+    }
+
+    /// How many cosets of the base domain it takes to determine the quotient polynomial.
+    /// Coset `i` is the points `i`, `i + e`, `i + 2e`, ... of the extended domain, where
+    /// `e` is [`Self::extension_factor`].
+    pub(crate) fn quotient_cosets(&self) -> usize {
+        self.quotient_poly_degree as usize
+    }
+
+    /// The first point of coset `i`, which is what sets it off from the base domain.
+    pub(crate) fn coset_shift(&self, i: usize) -> F {
+        self.g_coset * self.extended_omega.pow_vartime([i as u64])
+    }
+
+    /// The evaluations over coset `i` of the polynomial with coefficients `a`.
+    pub(crate) fn coeff_to_coset(&self, mut a: Vec<F>, i: usize) -> Vec<F> {
+        assert_eq!(a.len(), 1 << self.k);
+        Self::distribute_powers(&mut a, self.coset_shift(i));
+        best_fft(&mut a, self.omega, self.k);
+        a
+    }
+
+    /// Divides the polynomial with evaluations `a` over coset `i` by the vanishing
+    /// polynomial, which is constant there, and returns the coefficients of the
+    /// polynomial of degree below $2^k$ that agrees with the result on the coset.
+    pub(crate) fn divide_on_coset(&self, mut a: Vec<F>, i: usize) -> Vec<F> {
+        assert_eq!(a.len(), 1 << self.k);
+        let divisor = self.ifft_divisor * self.t_evaluations[i];
+        Self::ifft(&mut a, self.omega_inv, self.k, divisor);
+        // The shift is a root of unity, and so not zero.
+        Self::distribute_powers(&mut a, self.coset_shift(i).invert().unwrap());
+        a
+    }
+
+    /// How to get the quotient $\sum_j X^{jn} h_j(X)$ from its remainders $r_i(X)$ on the
+    /// cosets: $h_j$ is the sum over `i` of $r_i$ times entry `[j][i]`.
+    pub(crate) fn quotient_from_cosets(&self) -> Vec<Vec<F>> {
+        let cosets = self.quotient_cosets();
+        // On coset i, X^n is the constant points[i], so there r_i = \sum_j points[i]^j h_j.
+        let points: Vec<_> = (0..cosets)
+            .map(|i| self.coset_shift(i).pow_vartime([self.n]))
+            .collect();
+        let columns: Vec<_> = (0..cosets)
+            .map(|i| {
+                let mut evals = vec![F::ZERO; cosets];
+                evals[i] = F::ONE;
+                lagrange_interpolate(&points, &evals)
+            })
+            .collect();
+        (0..cosets)
+            .map(|j| columns.iter().map(|column| column[j]).collect())
+            .collect()
+    }
+
+    /// Multiplies `a[i]` by `base^i`.
+    fn distribute_powers(a: &mut [F], base: F) {
+        parallelize(a, |a, start| {
+            let mut power = base.pow_vartime([start as u64]);
+            for a in a {
+                *a *= &power;
+                power *= &base;
             }
         });
     }

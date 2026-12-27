@@ -6,8 +6,8 @@ use std::ops::RangeTo;
 
 use super::{
     circuit::{
-        Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner, Instance,
-        Selector,
+        Advice, Any, Assignment, Circuit, Column, ColumnType, ConstraintSystem, Fixed,
+        FloorPlanner, Instance, Selector,
     },
     lookup, permutation, vanishing, ChallengeBeta, ChallengeGamma, ChallengeTheta, ChallengeX,
     ChallengeY, Error, ProvingKey,
@@ -19,8 +19,8 @@ use crate::{
     poly::{
         self,
         commitment::{Blind, Params},
-        multiopen::{self, ProverQuery},
-        Coeff, LagrangeCoeff, Polynomial,
+        multiopen::{self, ColumnQuery},
+        Coeff, LagrangeCoeff, Polynomial, Rotation,
     },
 };
 use crate::{
@@ -68,8 +68,8 @@ pub fn create_proof<
     let meta = &pk.vk.cs;
 
     struct InstanceSingle<C: CurveAffine> {
-        pub instance_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-        pub instance_polys: Vec<Polynomial<C::Scalar, Coeff>>,
+        pub instance_values: Vec<poly::Column<'static, C::Scalar, LagrangeCoeff>>,
+        pub instance_polys: Vec<poly::Column<'static, C::Scalar, Coeff>>,
     }
 
     let instance: Vec<InstanceSingle<C>> = instances
@@ -86,13 +86,13 @@ pub fn create_proof<
                     for (poly, value) in poly.iter_mut().zip(values.iter()) {
                         *poly = *value;
                     }
-                    Ok(poly)
+                    Ok(pk.store(poly)?)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let instance_commitments_projective: Vec<_> = instance_values
                 .iter()
-                .map(|poly| params.commit_lagrange(poly, Blind::default()))
-                .collect();
+                .map(|poly| Ok(params.commit_lagrange(&*poly.load()?, Blind::default())))
+                .collect::<Result<_, Error>>()?;
             let mut instance_commitments =
                 vec![C::identity(); instance_commitments_projective.len()];
             C::Curve::batch_normalize(&instance_commitments_projective, &mut instance_commitments);
@@ -105,11 +105,8 @@ pub fn create_proof<
 
             let instance_polys: Vec<_> = instance_values
                 .iter()
-                .map(|poly| {
-                    let lagrange_vec = domain.lagrange_from_vec(poly.to_vec());
-                    domain.lagrange_to_coeff(lagrange_vec)
-                })
-                .collect();
+                .map(|poly| Ok(pk.store(domain.lagrange_to_coeff(poly.load()?.into_owned()))?))
+                .collect::<Result<_, Error>>()?;
 
             Ok(InstanceSingle {
                 instance_values,
@@ -119,8 +116,8 @@ pub fn create_proof<
         .collect::<Result<Vec<_>, _>>()?;
 
     struct AdviceSingle<C: CurveAffine> {
-        pub advice_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-        pub advice_polys: Vec<Polynomial<C::Scalar, Coeff>>,
+        pub advice_values: Vec<poly::Column<'static, C::Scalar, LagrangeCoeff>>,
+        pub advice_polys: Vec<poly::Column<'static, C::Scalar, Coeff>>,
         pub advice_blinds: Vec<Blind<C::Scalar>>,
     }
 
@@ -280,14 +277,15 @@ pub fn create_proof<
                 meta.constants.clone(),
             )?;
 
-            let mut advice = batch_invert_assigned(witness.advice);
-
-            // Add blinding factors to advice columns
-            for advice in &mut advice {
-                for cell in &mut advice[unusable_rows_start..] {
-                    *cell = C::Scalar::random(&mut rng);
-                }
-            }
+            let advice = batch_invert_assigned(witness.advice)
+                .map(|mut advice| {
+                    // Add blinding factors to advice columns
+                    for cell in &mut advice[unusable_rows_start..] {
+                        *cell = C::Scalar::random(&mut rng);
+                    }
+                    pk.store(advice)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
 
             // Compute commitments to advice column polynomials
             let advice_blinds: Vec<_> = advice
@@ -297,8 +295,8 @@ pub fn create_proof<
             let advice_commitments_projective: Vec<_> = advice
                 .iter()
                 .zip(advice_blinds.iter())
-                .map(|(poly, blind)| params.commit_lagrange(poly, *blind))
-                .collect();
+                .map(|(poly, blind)| Ok(params.commit_lagrange(&*poly.load()?, *blind)))
+                .collect::<Result<_, Error>>()?;
             let mut advice_commitments = vec![C::identity(); advice_commitments_projective.len()];
             C::Curve::batch_normalize(&advice_commitments_projective, &mut advice_commitments);
             let advice_commitments = advice_commitments;
@@ -309,10 +307,9 @@ pub fn create_proof<
             }
 
             let advice_polys: Vec<_> = advice
-                .clone()
-                .into_iter()
-                .map(|poly| domain.lagrange_to_coeff(poly))
-                .collect();
+                .iter()
+                .map(|poly| Ok(pk.store(domain.lagrange_to_coeff(poly.load()?.into_owned()))?))
+                .collect::<Result<_, Error>>()?;
 
             Ok(AdviceSingle {
                 advice_values: advice,
@@ -329,7 +326,7 @@ pub fn create_proof<
     let fixed_values: Vec<_> = pk
         .fixed_values
         .iter()
-        .map(|poly| value_evaluator.register_poly(poly))
+        .map(|poly| value_evaluator.register_poly(poly.borrowed()))
         .collect();
 
     // Register advice values with the polynomial evaluator.
@@ -339,7 +336,7 @@ pub fn create_proof<
             advice
                 .advice_values
                 .iter()
-                .map(|poly| value_evaluator.register_poly(poly))
+                .map(|poly| value_evaluator.register_poly(poly.borrowed()))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -351,7 +348,7 @@ pub fn create_proof<
             instance
                 .instance_values
                 .iter()
-                .map(|poly| value_evaluator.register_poly(poly))
+                .map(|poly| value_evaluator.register_poly(poly.borrowed()))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -374,7 +371,7 @@ pub fn create_proof<
                 .advice_polys
                 .iter()
                 .map(|poly| {
-                    let coset = pk.store(domain.coeff_to_extended(poly.clone()))?;
+                    let coset = pk.extend(&*poly.load()?)?;
                     Ok(coset_evaluator.register_poly(coset))
                 })
                 .collect::<Result<Vec<_>, Error>>()
@@ -389,7 +386,7 @@ pub fn create_proof<
                 .instance_polys
                 .iter()
                 .map(|poly| {
-                    let coset = pk.store(domain.coeff_to_extended(poly.clone()))?;
+                    let coset = pk.extend(&*poly.load()?)?;
                     Ok(coset_evaluator.register_poly(coset))
                 })
                 .collect::<Result<Vec<_>, Error>>()
@@ -500,7 +497,7 @@ pub fn create_proof<
         .collect::<Result<Vec<_>, _>>()?;
 
     // Commit to the vanishing argument's random polynomial for blinding h(x_3)
-    let vanishing = vanishing::Argument::commit(params, domain, &mut rng, transcript)?;
+    let vanishing = vanishing::Argument::commit(params, pk, &mut rng, transcript)?;
 
     // Obtain challenge for keeping all separate gates linearly independent
     let y: ChallengeY<_> = transcript.squeeze_challenge_scalar();
@@ -585,7 +582,7 @@ pub fn create_proof<
     // Construct the vanishing argument's h(X) commitments
     let vanishing = vanishing.construct(
         params,
-        domain,
+        pk,
         coset_evaluator,
         expressions,
         y,
@@ -598,59 +595,24 @@ pub fn create_proof<
 
     // Compute and hash instance evals for each circuit instance
     for instance in instance.iter() {
-        // Evaluate polynomials at omega^i x
-        let instance_evals: Vec<_> = meta
-            .instance_queries
-            .iter()
-            .map(|&(column, at)| {
-                eval_polynomial(
-                    &instance.instance_polys[column.index()],
-                    domain.rotate_omega(*x, at),
-                )
-            })
-            .collect();
-
-        // Hash each instance column evaluation
-        for eval in instance_evals.iter() {
-            transcript.write_scalar(*eval)?;
+        for eval in eval_queries(pk, &meta.instance_queries, &instance.instance_polys, x)? {
+            transcript.write_scalar(eval)?;
         }
     }
 
     // Compute and hash advice evals for each circuit instance
     for advice in advice.iter() {
-        // Evaluate polynomials at omega^i x
-        let advice_evals: Vec<_> = meta
-            .advice_queries
-            .iter()
-            .map(|&(column, at)| {
-                eval_polynomial(
-                    &advice.advice_polys[column.index()],
-                    domain.rotate_omega(*x, at),
-                )
-            })
-            .collect();
-
-        // Hash each advice column evaluation
-        for eval in advice_evals.iter() {
-            transcript.write_scalar(*eval)?;
+        for eval in eval_queries(pk, &meta.advice_queries, &advice.advice_polys, x)? {
+            transcript.write_scalar(eval)?;
         }
     }
 
     // Compute and hash fixed evals (shared across all circuit instances)
-    let fixed_evals: Vec<_> = meta
-        .fixed_queries
-        .iter()
-        .map(|&(column, at)| {
-            eval_polynomial(&pk.fixed_polys[column.index()], domain.rotate_omega(*x, at))
-        })
-        .collect();
-
-    // Hash each fixed column evaluation
-    for eval in fixed_evals.iter() {
-        transcript.write_scalar(*eval)?;
+    for eval in eval_queries(pk, &meta.fixed_queries, &pk.fixed_polys, x)? {
+        transcript.write_scalar(eval)?;
     }
 
-    let vanishing = vanishing.evaluate(x, xn, domain, transcript)?;
+    let vanishing = vanishing.evaluate(x, xn, pk, transcript)?;
 
     // Evaluate common permutation data
     pk.permutation.evaluate(x, transcript)?;
@@ -684,7 +646,7 @@ pub fn create_proof<
                         .cs
                         .instance_queries
                         .iter()
-                        .map(move |&(column, at)| ProverQuery {
+                        .map(move |&(column, at)| ColumnQuery {
                             point: domain.rotate_omega(*x, at),
                             poly: &instance.instance_polys[column.index()],
                             blind: Blind::default(),
@@ -695,7 +657,7 @@ pub fn create_proof<
                         .cs
                         .advice_queries
                         .iter()
-                        .map(move |&(column, at)| ProverQuery {
+                        .map(move |&(column, at)| ColumnQuery {
                             point: domain.rotate_omega(*x, at),
                             poly: &advice.advice_polys[column.index()],
                             blind: advice.advice_blinds[column.index()],
@@ -709,7 +671,7 @@ pub fn create_proof<
                 .cs
                 .fixed_queries
                 .iter()
-                .map(|&(column, at)| ProverQuery {
+                .map(|&(column, at)| ColumnQuery {
                     point: domain.rotate_omega(*x, at),
                     poly: &pk.fixed_polys[column.index()],
                     blind: Blind::default(),
@@ -719,7 +681,31 @@ pub fn create_proof<
         // We query the h(X) polynomial at x
         .chain(vanishing.open(x));
 
-    multiopen::create_proof(params, rng, transcript, instances).map_err(|_| Error::Opening)
+    multiopen::open(params, rng, transcript, instances).map_err(|_| Error::Opening)
+}
+
+/// Evaluates each of `queries` at the rotation of `x` that it asks for, reading each
+/// polynomial only once.
+fn eval_queries<C: CurveAffine, T: ColumnType>(
+    pk: &ProvingKey<C>,
+    queries: &[(Column<T>, Rotation)],
+    polys: &[poly::Column<'static, C::Scalar, Coeff>],
+    x: ChallengeX<C>,
+) -> Result<Vec<C::Scalar>, Error> {
+    let mut evals = vec![C::Scalar::ZERO; queries.len()];
+    for (index, poly) in polys.iter().enumerate() {
+        let mut loaded = None;
+        for (eval, (column, at)) in evals.iter_mut().zip(queries) {
+            if column.index() == index {
+                if loaded.is_none() {
+                    loaded = Some(poly.load()?);
+                }
+                let poly = loaded.as_ref().unwrap();
+                *eval = eval_polynomial(poly, pk.vk.domain.rotate_omega(*x, *at));
+            }
+        }
+    }
+    Ok(evals)
 }
 
 #[test]

@@ -117,16 +117,7 @@ impl<C: CurveAffine> Params<C> {
     /// slice of coefficients. The commitment will be blinded by the blinding
     /// factor `r`.
     pub fn commit(&self, poly: &Polynomial<C::Scalar, Coeff>, r: Blind<C::Scalar>) -> C::Curve {
-        let mut tmp_scalars = Vec::with_capacity(poly.len() + 1);
-        let mut tmp_bases = Vec::with_capacity(poly.len() + 1);
-
-        tmp_scalars.extend(poly.iter());
-        tmp_scalars.push(r.0);
-
-        tmp_bases.extend(self.g.iter());
-        tmp_bases.push(self.w);
-
-        best_multiexp::<C>(&tmp_scalars, &tmp_bases)
+        best_multiexp::<C>(poly, &self.g) + self.w * r.0
     }
 
     /// This commits to a polynomial using its evaluations over the $2^k$ size
@@ -137,16 +128,7 @@ impl<C: CurveAffine> Params<C> {
         poly: &Polynomial<C::Scalar, LagrangeCoeff>,
         r: Blind<C::Scalar>,
     ) -> C::Curve {
-        let mut tmp_scalars = Vec::with_capacity(poly.len() + 1);
-        let mut tmp_bases = Vec::with_capacity(poly.len() + 1);
-
-        tmp_scalars.extend(poly.iter());
-        tmp_scalars.push(r.0);
-
-        tmp_bases.extend(self.g_lagrange.iter());
-        tmp_bases.push(self.w);
-
-        best_multiexp::<C>(&tmp_scalars, &tmp_bases)
+        best_multiexp::<C>(poly, &self.g_lagrange) + self.w * r.0
     }
 
     /// Generates an empty multiscalar multiplication struct using the
