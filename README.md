@@ -207,21 +207,23 @@ Everything above is the PSE KZG/SHPLONK fork. The same idea holds on the origina
 every extended coset into that evaluator, those of the proving key included, and held them
 all until the quotient was done.
 
-`keygen_pk_to_disk` puts the key's cosets in scratch files as it computes them, and the
-prover then does the same with its own. The evaluator reads each chunk it needs back from
-there. Whatever does stay in RAM is now borrowed instead of copied, which helps the stock
-mode too. Key generation and one proof of an add/multiply chain, in one process:
+`keygen_pk_to_disk` puts every polynomial of the key in a scratch file as it computes it,
+and the prover then does the same with its own. The quotient never exists over the whole
+extended domain: the prover evaluates, divides and interpolates it on one coset of size
+`2^k` at a time, and gets its pieces from those results with a small linear system. What
+does stay in RAM is borrowed instead of copied, which helps the stock mode too. Key
+generation and one proof of an add/multiply chain, in one process:
 
-| rows | before | now, in RAM | now, on disk | on disk, under a limit |
+| rows | upstream | now, in RAM | now, on disk | on disk, under a limit |
 |---|---|---|---|---|
-| 2^17 | 547 MB, 18 s | 321 MB, 18 s | 138 MB, 19 s | 192 MB: 19 s |
-| 2^18 | 1093 MB, 26 s | 654 MB, 26 s | 265 MB, 28 s | 384 MB: 28 s |
-| 2^19 | 2182 MB, 49 s | 1334 MB, 48 s | 526 MB, 52 s | 640 MB: 51 s |
+| 2^17 | 547 MB, 18 s | 340 MB, 20 s | 62 MB, 20 s | 64 MB: 20 s |
+| 2^18 | 1093 MB, 26 s | 687 MB, 32 s | 121 MB, 35 s | 128 MB: 35 s |
+| 2^19 | 2182 MB, 49 s | 1334 MB, 49 s | 238 MB, 50 s | 256 MB: 50 s |
 
-Peak RSS and time of single runs on GitHub's Linux runners, a different one for each row;
-making the IPA parameters is not included. This goes less far than the KZG prover above, which
-needs 153 MB at 2^20: here the generators, every polynomial at its base size and the
-quotient itself stay in RAM. A limit just below the peak (512 MB at 2^19) gets it killed.
+Peak RSS and time of single runs on GitHub's Linux runners. The upstream column is from an
+earlier run on other machines, so compare its memory rather than its time; making the IPA
+parameters is not included. Still in RAM are the generators (64 MB at 2^19) and the witness
+while the circuit fills it in.
 
 The proofs are identical, also for a circuit with custom gates, copy constraints and
 lookups, which the test suite proves both ways. The fork is vendored at `halo2-zcash/`;
@@ -254,7 +256,7 @@ patch and steps in [`halo2-stream/integration`](halo2-stream/integration).
   separate checkout. Stock except `halo2_backend` and the `ooc-demo` crate; the
   diff is `halo2-stream/integration/halo2-params-streaming.patch`.
 - `halo2-zcash/` — a vendored upstream `zcash/halo2` fork (commit `261faac`,
-  trimmed to `halo2_proofs`) with `keygen_pk_to_disk`, which keeps the extended cosets of
+  trimmed to `halo2_proofs`) with `keygen_pk_to_disk`, which keeps the polynomials of
   the key and of the prover on disk; its `poly::Ast` evaluator reads them back by the chunk.
   The diff is `halo2-stream/integration/halo2-zcash-quotient-ooc.patch`.
 
