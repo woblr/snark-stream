@@ -221,7 +221,8 @@ constraints, lookup) with both kinds of key and compares the bytes, and with
 
 The patched fork is vendored at `halo2-zcash/` in the repo root (zcash/halo2 at
 `261faac`, trimmed to the `halo2_proofs` crate), so there is nothing to clone or
-apply: `halo2-zcash-quotient-ooc.patch` is the exact diff against upstream, for review.
+apply: `halo2-zcash-quotient-ooc.patch` is the exact diff against upstream, for review;
+`zcash-patch.sh` regenerates it after a change to the fork.
 
 ```sh
 cd halo2-zcash             # from the repo root
