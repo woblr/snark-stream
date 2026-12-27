@@ -26,11 +26,11 @@ index 0d87a21..644c10f 100644
  criterion = "0.3"
 diff --git a/halo2_proofs/examples/out-of-core.rs b/halo2_proofs/examples/out-of-core.rs
 new file mode 100644
-index 0000000..88bac93
+index 0000000..f9d76e6
 --- /dev/null
 +++ b/halo2_proofs/examples/out-of-core.rs
 @@ -0,0 +1,208 @@
-+//! snark-stream: key generation and one proof with the extended cosets in RAM or on disk,
++//! snark-stream: key generation and one proof with the polynomials in RAM or on disk,
 +//! for comparing their peak RSS. The proofs are the same.
 +//!
 +//!   out-of-core params <k> <params file>
@@ -239,7 +239,7 @@ index 0000000..88bac93
 +    );
 +}
 diff --git a/halo2_proofs/src/plonk.rs b/halo2_proofs/src/plonk.rs
-index e96cf3f..ecfabfc 100644
+index e96cf3f..18c78f6 100644
 --- a/halo2_proofs/src/plonk.rs
 +++ b/halo2_proofs/src/plonk.rs
 @@ -10,7 +10,7 @@ use group::ff::{Field, FromUniformBytes, PrimeField};
@@ -251,44 +251,53 @@ index e96cf3f..ecfabfc 100644
      Polynomial,
  };
  use crate::transcript::{ChallengeScalar, EncodedChallenge, Transcript};
-@@ -131,13 +131,16 @@ pub struct PinnedVerificationKey<'a, C: CurveAffine> {
+@@ -131,13 +131,15 @@ pub struct PinnedVerificationKey<'a, C: CurveAffine> {
  #[derive(Clone, Debug)]
  pub struct ProvingKey<C: CurveAffine> {
      vk: VerifyingKey<C>,
 -    l0: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
 -    l_blind: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
 -    l_last: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+-    fixed_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
+-    fixed_polys: Vec<Polynomial<C::Scalar, Coeff>>,
+-    fixed_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
 +    l0: poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>,
 +    l_blind: poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>,
 +    l_last: poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>,
-     fixed_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-     fixed_polys: Vec<Polynomial<C::Scalar, Coeff>>,
--    fixed_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
++    fixed_values: Vec<poly::Column<'static, C::Scalar, LagrangeCoeff>>,
++    fixed_polys: Vec<poly::Column<'static, C::Scalar, Coeff>>,
 +    fixed_cosets: Vec<poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>>,
      permutation: permutation::ProvingKey<C>,
-+    /// snark-stream: where the extended cosets are kept, the prover's included, if not in
-+    /// RAM.
++    /// snark-stream: where the polynomials are kept, the prover's included, if not in RAM.
 +    scratch: Option<std::path::PathBuf>,
  }
  
  impl<C: CurveAffine> ProvingKey<C> {
-@@ -145,6 +148,14 @@ impl<C: CurveAffine> ProvingKey<C> {
+@@ -145,6 +147,22 @@ impl<C: CurveAffine> ProvingKey<C> {
      pub fn get_vk(&self) -> &VerifyingKey<C> {
          &self.vk
      }
 +
-+    /// Keep one of the prover's cosets where those of this key are.
-+    fn store(
++    /// Keep one of the prover's polynomials where those of this key are.
++    fn store<B: poly::Basis + 'static>(
 +        &self,
-+        coset: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
++        poly: Polynomial<C::Scalar, B>,
++    ) -> io::Result<poly::Column<'static, C::Scalar, B>> {
++        poly::Column::store(poly, self.scratch.as_deref())
++    }
++
++    /// The evaluations of `poly` over the extended domain, kept in the same place.
++    fn extend(
++        &self,
++        poly: &Polynomial<C::Scalar, Coeff>,
 +    ) -> io::Result<poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>> {
-+        poly::Column::store(coset, self.scratch.as_deref())
++        poly::Column::extend(&self.vk.domain, poly, self.scratch.as_deref())
 +    }
  }
  
  impl<C: CurveAffine> VerifyingKey<C> {
 diff --git a/halo2_proofs/src/plonk/keygen.rs b/halo2_proofs/src/plonk/keygen.rs
-index bb26d5a..cff9509 100644
+index bb26d5a..f41266f 100644
 --- a/halo2_proofs/src/plonk/keygen.rs
 +++ b/halo2_proofs/src/plonk/keygen.rs
 @@ -1,6 +1,6 @@
@@ -308,7 +317,39 @@ index bb26d5a..cff9509 100644
          commitment::{Blind, Params},
          EvaluationDomain,
      },
-@@ -249,6 +249,35 @@ pub fn keygen_pk<C, ConcreteCircuit>(
+@@ -218,22 +218,16 @@ where
+         cs.constants.clone(),
+     )?;
+ 
+-    let mut fixed = batch_invert_assigned(assembly.fixed);
+-    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
+-    fixed.extend(
+-        selector_polys
+-            .into_iter()
+-            .map(|poly| domain.lagrange_from_vec(poly)),
+-    );
+-
+-    let permutation_vk = assembly
+-        .permutation
+-        .build_vk(params, &domain, &cs.permutation);
+-
+-    let fixed_commitments = fixed
+-        .iter()
+-        .map(|poly| params.commit_lagrange(poly, Blind::default()).to_affine())
++    let mut fixed_commitments: Vec<_> = batch_invert_assigned(assembly.fixed)
++        .map(|poly| params.commit_lagrange(&poly, Blind::default()).to_affine())
+         .collect();
++    let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
++    fixed_commitments.extend(selector_polys.into_iter().map(|poly| {
++        let poly = domain.lagrange_from_vec(poly);
++        params.commit_lagrange(&poly, Blind::default()).to_affine()
++    }));
++
++    let permutation_vk = assembly.permutation.build_vk(params, &domain);
+ 
+     Ok(VerifyingKey::from_parts(
+         domain,
+@@ -249,6 +243,35 @@ pub fn keygen_pk<C, ConcreteCircuit>(
      vk: VerifyingKey<C>,
      circuit: &ConcreteCircuit,
  ) -> Result<ProvingKey<C>, Error>
@@ -319,9 +360,9 @@ index bb26d5a..cff9509 100644
 +    build_pk(params, vk, circuit, None)
 +}
 +
-+/// snark-stream: [`keygen_pk`], but with the extended cosets, the bulk of the key, in
-+/// scratch files in `scratch`. The prover then keeps its own cosets there too, and reads
-+/// them a chunk at a time. The proofs are the same.
++/// snark-stream: [`keygen_pk`], but with every polynomial of the key in a scratch file in
++/// `scratch`. The prover then keeps its own there too, and computes the quotient one coset
++/// of the base domain at a time. The proofs are the same.
 +pub fn keygen_pk_to_disk<C, ConcreteCircuit>(
 +    params: &Params<C>,
 +    vk: VerifyingKey<C>,
@@ -344,22 +385,46 @@ index bb26d5a..cff9509 100644
  where
      C: CurveAffine,
      ConcreteCircuit: Circuit<C::Scalar>,
-@@ -294,19 +323,20 @@ where
+@@ -279,34 +302,31 @@ where
+         cs.constants.clone(),
+     )?;
  
-     let fixed_cosets = fixed_polys
-         .iter()
+-    let mut fixed = batch_invert_assigned(assembly.fixed);
++    let store = |poly| poly::Column::store(poly, scratch);
++    let mut fixed_values = batch_invert_assigned(assembly.fixed)
++        .map(store)
++        .collect::<Result<Vec<_>, _>>()?;
+     let (cs, selector_polys) = cs.compress_selectors(assembly.selectors);
+-    fixed.extend(
+-        selector_polys
+-            .into_iter()
+-            .map(|poly| vk.domain.lagrange_from_vec(poly)),
+-    );
+-
+-    let fixed_polys: Vec<_> = fixed
+-        .iter()
+-        .map(|poly| vk.domain.lagrange_to_coeff(poly.clone()))
+-        .collect();
++    for poly in selector_polys {
++        fixed_values.push(store(vk.domain.lagrange_from_vec(poly))?);
++    }
+ 
+-    let fixed_cosets = fixed_polys
+-        .iter()
 -        .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
 -        .collect();
-+        .map(|poly| poly::Column::store(vk.domain.coeff_to_extended(poly.clone()), scratch))
-+        .collect::<Result<_, _>>()?;
++    let mut fixed_polys = vec![];
++    let mut fixed_cosets = vec![];
++    for values in &fixed_values {
++        let poly = vk.domain.lagrange_to_coeff(values.load()?.into_owned());
++        fixed_cosets.push(poly::Column::extend(&vk.domain, &poly, scratch)?);
++        fixed_polys.push(poly::Column::store(poly, scratch)?);
++    }
  
 -    let permutation_pk = assembly
 -        .permutation
 -        .build_pk(params, &vk.domain, &cs.permutation);
-+    let permutation_pk =
-+        assembly
-+            .permutation
-+            .build_pk(params, &vk.domain, &cs.permutation, scratch)?;
++    let permutation_pk = assembly.permutation.build_pk(&vk.domain, scratch)?;
  
      // Compute l_0(X)
      // TODO: this can be done more efficiently
@@ -367,16 +432,16 @@ index bb26d5a..cff9509 100644
      l0[0] = C::Scalar::ONE;
      let l0 = vk.domain.lagrange_to_coeff(l0);
 -    let l0 = vk.domain.coeff_to_extended(l0);
-+    let l0 = poly::Column::store(vk.domain.coeff_to_extended(l0), scratch)?;
++    let l0 = poly::Column::extend(&vk.domain, &l0, scratch)?;
  
      // Compute l_blind(X) which evaluates to 1 for each blinding factor row
      // and 0 otherwise over the domain.
-@@ -315,14 +345,14 @@ where
+@@ -315,23 +335,24 @@ where
          *evaluation = C::Scalar::ONE;
      }
      let l_blind = vk.domain.lagrange_to_coeff(l_blind);
 -    let l_blind = vk.domain.coeff_to_extended(l_blind);
-+    let l_blind = poly::Column::store(vk.domain.coeff_to_extended(l_blind), scratch)?;
++    let l_blind = poly::Column::extend(&vk.domain, &l_blind, scratch)?;
  
      // Compute l_last(X) which evaluates to 1 on the first inactive row (just
      // before the blinding factors) and 0 otherwise over the domain
@@ -384,11 +449,15 @@ index bb26d5a..cff9509 100644
      l_last[params.n as usize - cs.blinding_factors() - 1] = C::Scalar::ONE;
      let l_last = vk.domain.lagrange_to_coeff(l_last);
 -    let l_last = vk.domain.coeff_to_extended(l_last);
-+    let l_last = poly::Column::store(vk.domain.coeff_to_extended(l_last), scratch)?;
++    let l_last = poly::Column::extend(&vk.domain, &l_last, scratch)?;
  
      Ok(ProvingKey {
          vk,
-@@ -333,5 +363,6 @@ where
+         l0,
+         l_blind,
+         l_last,
+-        fixed_values: fixed,
++        fixed_values,
          fixed_polys,
          fixed_cosets,
          permutation: permutation_pk,
@@ -396,9 +465,63 @@ index bb26d5a..cff9509 100644
      })
  }
 diff --git a/halo2_proofs/src/plonk/lookup/prover.rs b/halo2_proofs/src/plonk/lookup/prover.rs
-index c688212..7767617 100644
+index c688212..6d94697 100644
 --- a/halo2_proofs/src/plonk/lookup/prover.rs
 +++ b/halo2_proofs/src/plonk/lookup/prover.rs
+@@ -8,7 +8,7 @@ use crate::{
+     poly::{
+         self,
+         commitment::{Blind, Params},
+-        multiopen::ProverQuery,
++        multiopen::ColumnQuery,
+         Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation,
+     },
+     transcript::{EncodedChallenge, TranscriptWrite},
+@@ -27,16 +27,16 @@ use std::{
+ 
+ #[derive(Debug)]
+ pub(in crate::plonk) struct Permuted<C: CurveAffine, Ev> {
+-    compressed_input_expression: Polynomial<C::Scalar, LagrangeCoeff>,
+-    permuted_input_expression: Polynomial<C::Scalar, LagrangeCoeff>,
++    compressed_input_expression: poly::Column<'static, C::Scalar, LagrangeCoeff>,
++    permuted_input_expression: poly::Column<'static, C::Scalar, LagrangeCoeff>,
+     compressed_input_coset: poly::Ast<Ev, C::Scalar, ExtendedLagrangeCoeff>,
+-    permuted_input_poly: Polynomial<C::Scalar, Coeff>,
++    permuted_input_poly: poly::Column<'static, C::Scalar, Coeff>,
+     permuted_input_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
+     permuted_input_blind: Blind<C::Scalar>,
+-    compressed_table_expression: Polynomial<C::Scalar, LagrangeCoeff>,
++    compressed_table_expression: poly::Column<'static, C::Scalar, LagrangeCoeff>,
+     compressed_table_coset: poly::Ast<Ev, C::Scalar, ExtendedLagrangeCoeff>,
+-    permuted_table_expression: Polynomial<C::Scalar, LagrangeCoeff>,
+-    permuted_table_poly: Polynomial<C::Scalar, Coeff>,
++    permuted_table_expression: poly::Column<'static, C::Scalar, LagrangeCoeff>,
++    permuted_table_poly: poly::Column<'static, C::Scalar, Coeff>,
+     permuted_table_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
+     permuted_table_blind: Blind<C::Scalar>,
+ }
+@@ -44,17 +44,17 @@ pub(in crate::plonk) struct Permuted<C: CurveAffine, Ev> {
+ #[derive(Debug)]
+ pub(in crate::plonk) struct Committed<C: CurveAffine, Ev> {
+     permuted: Permuted<C, Ev>,
+-    product_poly: Polynomial<C::Scalar, Coeff>,
++    product_poly: poly::Column<'static, C::Scalar, Coeff>,
+     product_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
+     product_blind: Blind<C::Scalar>,
+ }
+ 
+ pub(in crate::plonk) struct Constructed<C: CurveAffine> {
+-    permuted_input_poly: Polynomial<C::Scalar, Coeff>,
++    permuted_input_poly: poly::Column<'static, C::Scalar, Coeff>,
+     permuted_input_blind: Blind<C::Scalar>,
+-    permuted_table_poly: Polynomial<C::Scalar, Coeff>,
++    permuted_table_poly: poly::Column<'static, C::Scalar, Coeff>,
+     permuted_table_blind: Blind<C::Scalar>,
+-    product_poly: Polynomial<C::Scalar, Coeff>,
++    product_poly: poly::Column<'static, C::Scalar, Coeff>,
+     product_blind: Blind<C::Scalar>,
+ }
+ 
 @@ -87,8 +87,8 @@ impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
          pk: &ProvingKey<C>,
          params: &Params<C>,
@@ -410,19 +533,38 @@ index c688212..7767617 100644
          theta: ChallengeTheta<C>,
          advice_values: &'a [poly::AstLeaf<Ev, LagrangeCoeff>],
          fixed_values: &'a [poly::AstLeaf<Ev, LagrangeCoeff>],
-@@ -223,9 +223,9 @@ impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
+@@ -222,22 +222,20 @@ impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
+         // Hash permuted table commitment
          transcript.write_point(permuted_table_commitment)?;
  
-         let permuted_input_coset = coset_evaluator
+-        let permuted_input_coset = coset_evaluator
 -            .register_poly(pk.vk.domain.coeff_to_extended(permuted_input_poly.clone()));
-+            .register_poly(pk.store(pk.vk.domain.coeff_to_extended(permuted_input_poly.clone()))?);
-         let permuted_table_coset = coset_evaluator
+-        let permuted_table_coset = coset_evaluator
 -            .register_poly(pk.vk.domain.coeff_to_extended(permuted_table_poly.clone()));
-+            .register_poly(pk.store(pk.vk.domain.coeff_to_extended(permuted_table_poly.clone()))?);
++        let permuted_input_coset = coset_evaluator.register_poly(pk.extend(&permuted_input_poly)?);
++        let permuted_table_coset = coset_evaluator.register_poly(pk.extend(&permuted_table_poly)?);
  
          Ok(Permuted {
-             compressed_input_expression,
-@@ -261,7 +261,7 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
+-            compressed_input_expression,
++            compressed_input_expression: pk.store(compressed_input_expression)?,
+             compressed_input_coset,
+-            permuted_input_expression,
+-            permuted_input_poly,
++            permuted_input_expression: pk.store(permuted_input_expression)?,
++            permuted_input_poly: pk.store(permuted_input_poly)?,
+             permuted_input_coset,
+             permuted_input_blind,
+-            compressed_table_expression,
++            compressed_table_expression: pk.store(compressed_table_expression)?,
+             compressed_table_coset,
+-            permuted_table_expression,
+-            permuted_table_poly,
++            permuted_table_expression: pk.store(permuted_table_expression)?,
++            permuted_table_poly: pk.store(permuted_table_poly)?,
+             permuted_table_coset,
+             permuted_table_blind,
+         })
+@@ -261,7 +259,7 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
          params: &Params<C>,
          beta: ChallengeBeta<C>,
          gamma: ChallengeGamma<C>,
@@ -431,18 +573,164 @@ index c688212..7767617 100644
          mut rng: R,
          transcript: &mut T,
      ) -> Result<Committed<C, Ev>, Error> {
-@@ -379,7 +379,8 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
+@@ -277,18 +275,23 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
+         // s_j(X) is the jth table expression in this lookup,
+         // s'(X) is the compression of the permuted table expressions,
+         // and i is the ith row of the expression.
++        let permuted_input_expression = self.permuted_input_expression.load()?;
++        let permuted_table_expression = self.permuted_table_expression.load()?;
+         let mut lookup_product = vec![C::Scalar::ZERO; params.n as usize];
+         // Denominator uses the permuted input expression and permuted table expression
+         parallelize(&mut lookup_product, |lookup_product, start| {
+             for ((lookup_product, permuted_input_value), permuted_table_value) in lookup_product
+                 .iter_mut()
+-                .zip(self.permuted_input_expression[start..].iter())
+-                .zip(self.permuted_table_expression[start..].iter())
++                .zip(permuted_input_expression[start..].iter())
++                .zip(permuted_table_expression[start..].iter())
+             {
+                 *lookup_product = (*beta + permuted_input_value) * &(*gamma + permuted_table_value);
+             }
+         });
+ 
++        #[cfg(not(feature = "sanity-checks"))]
++        drop((permuted_input_expression, permuted_table_expression));
++
+         // Batch invert to obtain the denominators for the lookup product
+         // polynomials
+         lookup_product.iter_mut().batch_invert();
+@@ -296,17 +299,22 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
+         // Finish the computation of the entire fraction by computing the numerators
+         // (\theta^{m-1} a_0(\omega^i) + \theta^{m-2} a_1(\omega^i) + ... + \theta a_{m-2}(\omega^i) + a_{m-1}(\omega^i) + \beta)
+         // * (\theta^{m-1} s_0(\omega^i) + \theta^{m-2} s_1(\omega^i) + ... + \theta s_{m-2}(\omega^i) + s_{m-1}(\omega^i) + \gamma)
++        let compressed_input_expression = self.compressed_input_expression.load()?;
++        let compressed_table_expression = self.compressed_table_expression.load()?;
+         parallelize(&mut lookup_product, |product, start| {
+             for ((product, &input_term), &table_term) in product
+                 .iter_mut()
+-                .zip(self.compressed_input_expression[start..].iter())
+-                .zip(self.compressed_table_expression[start..].iter())
++                .zip(compressed_input_expression[start..].iter())
++                .zip(compressed_table_expression[start..].iter())
+             {
+                 *product *= &(input_term + &*beta);
+                 *product *= &(table_term + &*gamma);
+             }
+         });
+ 
++        #[cfg(not(feature = "sanity-checks"))]
++        drop((compressed_input_expression, compressed_table_expression));
++
+         // The product vector is a vector of products of fractions of the form
+         //
+         // Numerator: (\theta^{m-1} a_0(\omega^i) + \theta^{m-2} a_1(\omega^i) + ... + \theta a_{m-2}(\omega^i) + a_{m-1}(\omega^i) + \beta)
+@@ -351,17 +359,17 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
+             // - z(X) (\theta^{m-1} a_0(X) + ... + a_{m-1}(X) + \beta) (\theta^{m-1} s_0(X) + ... + s_{m-1}(X) + \gamma)
+             for i in 0..u {
+                 let mut left = z[i + 1];
+-                let permuted_input_value = &self.permuted_input_expression[i];
++                let permuted_input_value = &permuted_input_expression[i];
+ 
+-                let permuted_table_value = &self.permuted_table_expression[i];
++                let permuted_table_value = &permuted_table_expression[i];
+ 
+                 left *= &(*beta + permuted_input_value);
+                 left *= &(*gamma + permuted_table_value);
+ 
+                 let mut right = z[i];
+-                let mut input_term = self.compressed_input_expression[i];
++                let mut input_term = compressed_input_expression[i];
+ 
+-                let mut table_term = self.compressed_table_expression[i];
++                let mut table_term = compressed_table_expression[i];
+ 
+                 input_term += &(*beta);
+                 table_term += &(*gamma);
+@@ -379,14 +387,15 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
          let product_blind = Blind(C::Scalar::random(rng));
          let product_commitment = params.commit_lagrange(&z, product_blind).to_affine();
          let z = pk.vk.domain.lagrange_to_coeff(z);
 -        let product_coset = evaluator.register_poly(pk.vk.domain.coeff_to_extended(z.clone()));
-+        let product_coset =
-+            evaluator.register_poly(pk.store(pk.vk.domain.coeff_to_extended(z.clone()))?);
++        let product_coset = evaluator.register_poly(pk.extend(&z)?);
++        let product_poly = pk.store(z)?;
  
          // Hash product commitment
          transcript.write_point(product_commitment)?;
+ 
+         Ok(Committed::<C, _> {
+             permuted: self,
+-            product_poly: z,
++            product_poly,
+             product_coset,
+             product_blind,
+         })
+@@ -489,11 +498,15 @@ impl<C: CurveAffine> Constructed<C> {
+         let x_inv = domain.rotate_omega(*x, Rotation::prev());
+         let x_next = domain.rotate_omega(*x, Rotation::next());
+ 
+-        let product_eval = eval_polynomial(&self.product_poly, *x);
+-        let product_next_eval = eval_polynomial(&self.product_poly, x_next);
+-        let permuted_input_eval = eval_polynomial(&self.permuted_input_poly, *x);
+-        let permuted_input_inv_eval = eval_polynomial(&self.permuted_input_poly, x_inv);
+-        let permuted_table_eval = eval_polynomial(&self.permuted_table_poly, *x);
++        let product_poly = self.product_poly.load()?;
++        let product_eval = eval_polynomial(&product_poly, *x);
++        let product_next_eval = eval_polynomial(&product_poly, x_next);
++        drop(product_poly);
++        let permuted_input_poly = self.permuted_input_poly.load()?;
++        let permuted_input_eval = eval_polynomial(&permuted_input_poly, *x);
++        let permuted_input_inv_eval = eval_polynomial(&permuted_input_poly, x_inv);
++        drop(permuted_input_poly);
++        let permuted_table_eval = eval_polynomial(&self.permuted_table_poly.load()?, *x);
+ 
+         // Hash each advice evaluation
+         for eval in iter::empty()
+@@ -515,37 +528,37 @@ impl<C: CurveAffine> Evaluated<C> {
+         &'a self,
+         pk: &'a ProvingKey<C>,
+         x: ChallengeX<C>,
+-    ) -> impl Iterator<Item = ProverQuery<'a, C>> + Clone {
++    ) -> impl Iterator<Item = ColumnQuery<'a, C>> + Clone {
+         let x_inv = pk.vk.domain.rotate_omega(*x, Rotation::prev());
+         let x_next = pk.vk.domain.rotate_omega(*x, Rotation::next());
+ 
+         iter::empty()
+             // Open lookup product commitments at x
+-            .chain(Some(ProverQuery {
++            .chain(Some(ColumnQuery {
+                 point: *x,
+                 poly: &self.constructed.product_poly,
+                 blind: self.constructed.product_blind,
+             }))
+             // Open lookup input commitments at x
+-            .chain(Some(ProverQuery {
++            .chain(Some(ColumnQuery {
+                 point: *x,
+                 poly: &self.constructed.permuted_input_poly,
+                 blind: self.constructed.permuted_input_blind,
+             }))
+             // Open lookup table commitments at x
+-            .chain(Some(ProverQuery {
++            .chain(Some(ColumnQuery {
+                 point: *x,
+                 poly: &self.constructed.permuted_table_poly,
+                 blind: self.constructed.permuted_table_blind,
+             }))
+             // Open lookup input commitments at x_inv
+-            .chain(Some(ProverQuery {
++            .chain(Some(ColumnQuery {
+                 point: x_inv,
+                 poly: &self.constructed.permuted_input_poly,
+                 blind: self.constructed.permuted_input_blind,
+             }))
+             // Open lookup product commitments at x_next
+-            .chain(Some(ProverQuery {
++            .chain(Some(ColumnQuery {
+                 point: x_next,
+                 poly: &self.constructed.product_poly,
+                 blind: self.constructed.product_blind,
 diff --git a/halo2_proofs/src/plonk/permutation.rs b/halo2_proofs/src/plonk/permutation.rs
-index c81de27..bffe243 100644
+index c81de27..68871cd 100644
 --- a/halo2_proofs/src/plonk/permutation.rs
 +++ b/halo2_proofs/src/plonk/permutation.rs
 @@ -1,7 +1,7 @@
@@ -450,54 +738,198 @@ index c81de27..bffe243 100644
  use crate::{
      arithmetic::CurveAffine,
 -    poly::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial},
-+    poly::{self, Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial},
++    poly::{self, Coeff, ExtendedLagrangeCoeff, LagrangeCoeff},
  };
  
  pub(crate) mod keygen;
-@@ -80,5 +80,5 @@ pub(crate) struct VerifyingKey<C: CurveAffine> {
+@@ -78,7 +78,7 @@ pub(crate) struct VerifyingKey<C: CurveAffine> {
+ /// The proving key for a single permutation argument.
+ #[derive(Clone, Debug)]
  pub(crate) struct ProvingKey<C: CurveAffine> {
-     permutations: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-     polys: Vec<Polynomial<C::Scalar, Coeff>>,
+-    permutations: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
+-    polys: Vec<Polynomial<C::Scalar, Coeff>>,
 -    pub(super) cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
++    permutations: Vec<poly::Column<'static, C::Scalar, LagrangeCoeff>>,
++    polys: Vec<poly::Column<'static, C::Scalar, Coeff>>,
 +    pub(super) cosets: Vec<poly::Column<'static, C::Scalar, ExtendedLagrangeCoeff>>,
  }
 diff --git a/halo2_proofs/src/plonk/permutation/keygen.rs b/halo2_proofs/src/plonk/permutation/keygen.rs
-index e328ed5..8d56c46 100644
+index e328ed5..8a41028 100644
 --- a/halo2_proofs/src/plonk/permutation/keygen.rs
 +++ b/halo2_proofs/src/plonk/permutation/keygen.rs
-@@ -1,3 +1,5 @@
-+use std::{io, path::Path};
+@@ -1,15 +1,15 @@
+-use group::{
+-    ff::{Field, PrimeField},
+-    Curve,
+-};
++use std::{io, iter, path::Path};
 +
- use group::{
-     ff::{Field, PrimeField},
-     Curve,
-@@ -8,6 +10,7 @@ use crate::{
-     arithmetic::CurveAffine,
++use group::{ff::WithSmallOrderMulGroup, Curve};
+ 
+ use super::{Argument, ProvingKey, VerifyingKey};
+ use crate::{
+-    arithmetic::CurveAffine,
++    arithmetic::{parallelize, CurveAffine},
      plonk::{Any, Column, Error},
      poly::{
 +        self,
          commitment::{Blind, Params},
-         EvaluationDomain,
+-        EvaluationDomain,
++        EvaluationDomain, LagrangeCoeff, Polynomial,
      },
-@@ -157,7 +160,8 @@ impl Assembly {
+ };
+ 
+@@ -99,114 +99,70 @@ impl Assembly {
+         Ok(())
+     }
+ 
+-    pub(crate) fn build_vk<C: CurveAffine>(
++    /// The permutation polynomials, computed one by one from the description in the
++    /// assembly.
++    fn into_polys<F: WithSmallOrderMulGroup<3>>(
+         self,
+-        params: &Params<C>,
+-        domain: &EvaluationDomain<C::Scalar>,
+-        p: &Argument,
+-    ) -> VerifyingKey<C> {
++        domain: &EvaluationDomain<F>,
++    ) -> impl Iterator<Item = Polynomial<F, LagrangeCoeff>> + '_ {
++        let mapping = self.mapping;
++        // The rest of the assembly is only needed to build the mapping.
++        drop((self.aux, self.sizes));
++
+         // Compute [omega^0, omega^1, ..., omega^{params.n - 1}]
+-        let mut omega_powers = Vec::with_capacity(params.n as usize);
+-        {
+-            let mut cur = C::Scalar::ONE;
+-            for _ in 0..params.n {
+-                omega_powers.push(cur);
+-                cur *= &domain.get_omega();
+-            }
++        let mut omega_powers = domain.empty_lagrange();
++        let mut cur = F::ONE;
++        for power in omega_powers.iter_mut() {
++            *power = cur;
++            cur *= &domain.get_omega();
+         }
+-
+-        // Compute [omega_powers * \delta^0, omega_powers * \delta^1, ..., omega_powers * \delta^m]
+-        let mut deltaomega = Vec::with_capacity(p.columns.len());
+-        {
+-            let mut cur = C::Scalar::ONE;
+-            for _ in 0..p.columns.len() {
+-                let mut omega_powers = omega_powers.clone();
+-                for o in &mut omega_powers {
+-                    *o *= &cur;
++        // Compute [\delta^0, \delta^1, ..., \delta^m]
++        let deltas: Vec<_> = iter::successors(Some(F::ONE), |delta| Some(*delta * F::DELTA))
++            .take(mapping.len())
++            .collect();
++
++        mapping.into_iter().map(move |mapping| {
++            let mut poly = domain.empty_lagrange();
++            parallelize(&mut poly, |poly, start| {
++                for (value, (i, j)) in poly.iter_mut().zip(&mapping[start..]) {
++                    *value = deltas[*i] * omega_powers[*j];
+                 }
+-
+-                deltaomega.push(omega_powers);
+-
+-                cur *= &C::Scalar::DELTA;
+-            }
+-        }
+-
+-        // Pre-compute commitments for the URS.
+-        let mut commitments = Vec::with_capacity(p.columns.len());
+-        for i in 0..p.columns.len() {
+-            // Computes the permutation polynomial based on the permutation
+-            // description in the assembly.
+-            let mut permutation_poly = domain.empty_lagrange();
+-            for (j, p) in permutation_poly.iter_mut().enumerate() {
+-                let (permuted_i, permuted_j) = self.mapping[i][j];
+-                *p = deltaomega[permuted_i][permuted_j];
+-            }
+-
+-            // Compute commitment to permutation polynomial
+-            commitments.push(
+-                params
+-                    .commit_lagrange(&permutation_poly, Blind::default())
+-                    .to_affine(),
+-            );
+-        }
+-        VerifyingKey { commitments }
++            });
++            poly
++        })
+     }
+ 
+-    pub(crate) fn build_pk<C: CurveAffine>(
++    pub(crate) fn build_vk<C: CurveAffine>(
+         self,
          params: &Params<C>,
          domain: &EvaluationDomain<C::Scalar>,
-         p: &Argument,
+-        p: &Argument,
 -    ) -> ProvingKey<C> {
+-        // Compute [omega^0, omega^1, ..., omega^{params.n - 1}]
+-        let mut omega_powers = Vec::with_capacity(params.n as usize);
+-        {
+-            let mut cur = C::Scalar::ONE;
+-            for _ in 0..params.n {
+-                omega_powers.push(cur);
+-                cur *= &domain.get_omega();
+-            }
+-        }
+-
+-        // Compute [omega_powers * \delta^0, omega_powers * \delta^1, ..., omega_powers * \delta^m]
+-        let mut deltaomega = Vec::with_capacity(p.columns.len());
+-        {
+-            let mut cur = C::Scalar::ONE;
+-            for _ in 0..p.columns.len() {
+-                let mut omega_powers = omega_powers.clone();
+-                for o in &mut omega_powers {
+-                    *o *= &cur;
+-                }
+-
+-                deltaomega.push(omega_powers);
+-
+-                cur *= &C::Scalar::DELTA;
+-            }
++    ) -> VerifyingKey<C> {
++        VerifyingKey {
++            commitments: self
++                .into_polys(domain)
++                .map(|poly| params.commit_lagrange(&poly, Blind::default()).to_affine())
++                .collect(),
+         }
++    }
+ 
+-        // Compute permutation polynomials, convert to coset form.
++    pub(crate) fn build_pk<C: CurveAffine>(
++        self,
++        domain: &EvaluationDomain<C::Scalar>,
 +        scratch: Option<&Path>,
 +    ) -> io::Result<ProvingKey<C>> {
-         // Compute [omega^0, omega^1, ..., omega^{params.n - 1}]
-         let mut omega_powers = Vec::with_capacity(params.n as usize);
-         {
-@@ -201,12 +205,15 @@ impl Assembly {
-             permutations.push(permutation_poly.clone());
+         let mut permutations = vec![];
+         let mut polys = vec![];
+         let mut cosets = vec![];
+-        for i in 0..p.columns.len() {
+-            // Computes the permutation polynomial based on the permutation
+-            // description in the assembly.
+-            let mut permutation_poly = domain.empty_lagrange();
+-            for (j, p) in permutation_poly.iter_mut().enumerate() {
+-                let (permuted_i, permuted_j) = self.mapping[i][j];
+-                *p = deltaomega[permuted_i][permuted_j];
+-            }
+-
+-            // Store permutation polynomial and precompute its coset evaluation
+-            permutations.push(permutation_poly.clone());
++        for permutation_poly in self.into_polys(domain) {
++            permutations.push(poly::Column::store(permutation_poly.clone(), scratch)?);
              let poly = domain.lagrange_to_coeff(permutation_poly);
-             polys.push(poly.clone());
+-            polys.push(poly.clone());
 -            cosets.push(domain.coeff_to_extended(poly));
-+            cosets.push(poly::Column::store(
-+                domain.coeff_to_extended(poly),
-+                scratch,
-+            )?);
++            cosets.push(poly::Column::extend(domain, &poly, scratch)?);
++            polys.push(poly::Column::store(poly, scratch)?);
          }
 -        ProvingKey {
 +        Ok(ProvingKey {
@@ -509,11 +941,46 @@ index e328ed5..8d56c46 100644
      }
  }
 diff --git a/halo2_proofs/src/plonk/permutation/prover.rs b/halo2_proofs/src/plonk/permutation/prover.rs
-index a417428..ed5695a 100644
+index a417428..ef2a1e8 100644
 --- a/halo2_proofs/src/plonk/permutation/prover.rs
 +++ b/halo2_proofs/src/plonk/permutation/prover.rs
-@@ -60,7 +60,7 @@ impl Argument {
-         instance: &[Polynomial<C::Scalar, LagrangeCoeff>],
+@@ -13,14 +13,14 @@ use crate::{
+     poly::{
+         self,
+         commitment::{Blind, Params},
+-        multiopen::ProverQuery,
+-        Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation,
++        multiopen::ColumnQuery,
++        Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Rotation,
+     },
+     transcript::{EncodedChallenge, TranscriptWrite},
+ };
+ 
+ pub struct CommittedSet<C: CurveAffine, Ev> {
+-    permutation_product_poly: Polynomial<C::Scalar, Coeff>,
++    permutation_product_poly: poly::Column<'static, C::Scalar, Coeff>,
+     permutation_product_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
+     permutation_product_blind: Blind<C::Scalar>,
+ }
+@@ -30,7 +30,7 @@ pub(crate) struct Committed<C: CurveAffine, Ev> {
+ }
+ 
+ pub struct ConstructedSet<C: CurveAffine> {
+-    permutation_product_poly: Polynomial<C::Scalar, Coeff>,
++    permutation_product_poly: poly::Column<'static, C::Scalar, Coeff>,
+     permutation_product_blind: Blind<C::Scalar>,
+ }
+ 
+@@ -55,12 +55,12 @@ impl Argument {
+         params: &Params<C>,
+         pk: &plonk::ProvingKey<C>,
+         pkey: &ProvingKey<C>,
+-        advice: &[Polynomial<C::Scalar, LagrangeCoeff>],
+-        fixed: &[Polynomial<C::Scalar, LagrangeCoeff>],
+-        instance: &[Polynomial<C::Scalar, LagrangeCoeff>],
++        advice: &[poly::Column<'static, C::Scalar, LagrangeCoeff>],
++        fixed: &[poly::Column<'static, C::Scalar, LagrangeCoeff>],
++        instance: &[poly::Column<'static, C::Scalar, LagrangeCoeff>],
          beta: ChallengeBeta<C>,
          gamma: ChallengeGamma<C>,
 -        evaluator: &mut poly::Evaluator<Ev, C::Scalar, ExtendedLagrangeCoeff>,
@@ -521,45 +988,315 @@ index a417428..ed5695a 100644
          mut rng: R,
          transcript: &mut T,
      ) -> Result<Committed<C, Ev>, Error> {
-@@ -175,7 +175,7 @@ impl Argument {
-             let permutation_product_poly = z.clone();
+@@ -104,10 +104,12 @@ impl Argument {
+                     Any::Fixed => fixed,
+                     Any::Instance => instance,
+                 };
++                let values = values[column.index()].load()?;
++                let permuted_column_values = permuted_column_values.load()?;
+                 parallelize(&mut modified_values, |modified_values, start| {
+                     for ((modified_values, value), permuted_value) in modified_values
+                         .iter_mut()
+-                        .zip(values[column.index()][start..].iter())
++                        .zip(values[start..].iter())
+                         .zip(permuted_column_values[start..].iter())
+                     {
+                         *modified_values *= &(*beta * permuted_value + &*gamma + value);
+@@ -127,11 +129,11 @@ impl Argument {
+                     Any::Fixed => fixed,
+                     Any::Instance => instance,
+                 };
++                let values = values[column.index()].load()?;
+                 parallelize(&mut modified_values, |modified_values, start| {
+                     let mut deltaomega = deltaomega * &omega.pow_vartime([start as u64]);
+-                    for (modified_values, value) in modified_values
+-                        .iter_mut()
+-                        .zip(values[column.index()][start..].iter())
++                    for (modified_values, value) in
++                        modified_values.iter_mut().zip(values[start..].iter())
+                     {
+                         // Multiply by p_j(\omega^i) + \delta^j \omega^i \beta
+                         *modified_values *= &(deltaomega * &*beta + &*gamma + value);
+@@ -152,13 +154,15 @@ impl Argument {
  
-             let permutation_product_coset =
+             // Compute the evaluations of the permutation product polynomial
+             // over our domain, starting with z[0] = 1
+-            let mut z = vec![last_z];
++            let mut z = Vec::with_capacity(params.n as usize);
++            z.push(last_z);
+             for row in 1..(params.n as usize) {
+                 let mut tmp = z[row - 1];
+ 
+                 tmp *= &modified_values[row - 1];
+                 z.push(tmp);
+             }
++            drop(modified_values);
+             let mut z = domain.lagrange_from_vec(z);
+             // Set blinding factors
+             for z in &mut z[params.n as usize - blinding_factors..] {
+@@ -172,10 +176,8 @@ impl Argument {
+             let permutation_product_commitment_projective = params.commit_lagrange(&z, blind);
+             let permutation_product_blind = blind;
+             let z = domain.lagrange_to_coeff(z);
+-            let permutation_product_poly = z.clone();
+-
+-            let permutation_product_coset =
 -                evaluator.register_poly(domain.coeff_to_extended(z.clone()));
-+                evaluator.register_poly(pk.store(domain.coeff_to_extended(z))?);
++            let permutation_product_coset = evaluator.register_poly(pk.extend(&z)?);
++            let permutation_product_poly = pk.store(z)?;
  
              let permutation_product_commitment =
                  permutation_product_commitment_projective.to_affine();
+@@ -217,46 +219,43 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Committed<C, Ev> {
+         let blinding_factors = pk.vk.cs.blinding_factors();
+         let last_rotation = Rotation(-((blinding_factors + 1) as i32));
+ 
+-        let constructed = Constructed {
+-            sets: self
+-                .sets
+-                .iter()
+-                .map(|set| ConstructedSet {
+-                    permutation_product_poly: set.permutation_product_poly.clone(),
++        let (sets, product_cosets): (Vec<_>, Vec<_>) = self
++            .sets
++            .into_iter()
++            .map(|set| {
++                let constructed = ConstructedSet {
++                    permutation_product_poly: set.permutation_product_poly,
+                     permutation_product_blind: set.permutation_product_blind,
+-                })
+-                .collect(),
+-        };
++                };
++                (constructed, set.permutation_product_coset)
++            })
++            .unzip();
++        let constructed = Constructed { sets };
+ 
+         let expressions = iter::empty()
+             // Enforce only for the first set.
+             // l_0(X) * (1 - z_0(X)) = 0
+             .chain(
+-                self.sets
++                product_cosets
+                     .first()
+-                    .map(|first_set| (poly::Ast::one() - first_set.permutation_product_coset) * l0),
++                    .map(|first_set| (poly::Ast::one() - *first_set) * l0),
+             )
+             // Enforce only for the last set.
+             // l_last(X) * (z_l(X)^2 - z_l(X)) = 0
+-            .chain(self.sets.last().map(|last_set| {
+-                ((poly::Ast::from(last_set.permutation_product_coset)
+-                    * last_set.permutation_product_coset)
+-                    - last_set.permutation_product_coset)
+-                    * l_last
+-            }))
++            .chain(
++                product_cosets.last().map(|last_set| {
++                    ((poly::Ast::from(*last_set) * *last_set) - *last_set) * l_last
++                }),
++            )
+             // Except for the first set, enforce.
+             // l_0(X) * (z_i(X) - z_{i-1}(\omega^(last) X)) = 0
+             .chain(
+-                self.sets
++                product_cosets
+                     .iter()
+                     .skip(1)
+-                    .zip(self.sets.iter())
++                    .zip(product_cosets.iter())
+                     .map(|(set, last_set)| {
+-                        (poly::Ast::from(set.permutation_product_coset)
+-                            - last_set
+-                                .permutation_product_coset
+-                                .with_rotation(last_rotation))
+-                            * l0
++                        (poly::Ast::from(*set) - last_set.with_rotation(last_rotation)) * l0
+                     })
+                     .collect::<Vec<_>>(),
+             )
+@@ -266,16 +265,14 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Committed<C, Ev> {
+             // - z_i(X) \prod_j (p(X) + \delta^j \beta X + \gamma)
+             // )
+             .chain(
+-                self.sets
++                product_cosets
+                     .into_iter()
+                     .zip(p.columns.chunks(chunk_len))
+                     .zip(permutation_cosets.chunks(chunk_len))
+                     .enumerate()
+                     .map(move |(chunk_index, ((set, columns), cosets))| {
+-                        let mut left = poly::Ast::<_, C::Scalar, _>::from(
+-                            set.permutation_product_coset
+-                                .with_rotation(Rotation::next()),
+-                        );
++                        let mut left =
++                            poly::Ast::<_, C::Scalar, _>::from(set.with_rotation(Rotation::next()));
+                         for (values, permutation) in columns
+                             .iter()
+                             .map(|&column| match column.column_type() {
+@@ -290,7 +287,7 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Committed<C, Ev> {
+                                 + poly::Ast::ConstantTerm(*gamma);
+                         }
+ 
+-                        let mut right = poly::Ast::from(set.permutation_product_coset);
++                        let mut right = poly::Ast::from(set);
+                         let mut current_delta = *beta
+                             * &(C::Scalar::DELTA.pow_vartime([(chunk_index * chunk_len) as u64]));
+                         for values in columns.iter().map(|&column| match column.column_type() {
+@@ -316,8 +313,8 @@ impl<C: CurveAffine> super::ProvingKey<C> {
+     pub(in crate::plonk) fn open(
+         &self,
+         x: ChallengeX<C>,
+-    ) -> impl Iterator<Item = ProverQuery<'_, C>> + Clone {
+-        self.polys.iter().map(move |poly| ProverQuery {
++    ) -> impl Iterator<Item = ColumnQuery<'_, C>> + Clone {
++        self.polys.iter().map(move |poly| ColumnQuery {
+             point: *x,
+             poly,
+             blind: Blind::default(),
+@@ -330,8 +327,8 @@ impl<C: CurveAffine> super::ProvingKey<C> {
+         transcript: &mut T,
+     ) -> Result<(), Error> {
+         // Hash permutation evals
+-        for eval in self.polys.iter().map(|poly| eval_polynomial(poly, *x)) {
+-            transcript.write_scalar(eval)?;
++        for poly in &self.polys {
++            transcript.write_scalar(eval_polynomial(&poly.load()?, *x))?;
+         }
+ 
+         Ok(())
+@@ -352,12 +349,11 @@ impl<C: CurveAffine> Constructed<C> {
+             let mut sets = self.sets.iter();
+ 
+             while let Some(set) = sets.next() {
+-                let permutation_product_eval = eval_polynomial(&set.permutation_product_poly, *x);
++                let product_poly = set.permutation_product_poly.load()?;
++                let permutation_product_eval = eval_polynomial(&product_poly, *x);
+ 
+-                let permutation_product_next_eval = eval_polynomial(
+-                    &set.permutation_product_poly,
+-                    domain.rotate_omega(*x, Rotation::next()),
+-                );
++                let permutation_product_next_eval =
++                    eval_polynomial(&product_poly, domain.rotate_omega(*x, Rotation::next()));
+ 
+                 // Hash permutation product evals
+                 for eval in iter::empty()
+@@ -372,7 +368,7 @@ impl<C: CurveAffine> Constructed<C> {
+                 // first value of the next set's running product, chaining them together.
+                 if sets.len() > 0 {
+                     let permutation_product_last_eval = eval_polynomial(
+-                        &set.permutation_product_poly,
++                        &product_poly,
+                         domain.rotate_omega(*x, Rotation(-((blinding_factors + 1) as i32))),
+                     );
+ 
+@@ -390,7 +386,7 @@ impl<C: CurveAffine> Evaluated<C> {
+         &'a self,
+         pk: &'a plonk::ProvingKey<C>,
+         x: ChallengeX<C>,
+-    ) -> impl Iterator<Item = ProverQuery<'a, C>> + Clone {
++    ) -> impl Iterator<Item = ColumnQuery<'a, C>> + Clone {
+         let blinding_factors = pk.vk.cs.blinding_factors();
+         let x_next = pk.vk.domain.rotate_omega(*x, Rotation::next());
+         let x_last = pk
+@@ -402,12 +398,12 @@ impl<C: CurveAffine> Evaluated<C> {
+             .chain(self.constructed.sets.iter().flat_map(move |set| {
+                 iter::empty()
+                     // Open permutation product commitments at x and \omega x
+-                    .chain(Some(ProverQuery {
++                    .chain(Some(ColumnQuery {
+                         point: *x,
+                         poly: &set.permutation_product_poly,
+                         blind: set.permutation_product_blind,
+                     }))
+-                    .chain(Some(ProverQuery {
++                    .chain(Some(ColumnQuery {
+                         point: x_next,
+                         poly: &set.permutation_product_poly,
+                         blind: set.permutation_product_blind,
+@@ -423,7 +419,7 @@ impl<C: CurveAffine> Evaluated<C> {
+                     .rev()
+                     .skip(1)
+                     .flat_map(move |set| {
+-                        Some(ProverQuery {
++                        Some(ColumnQuery {
+                             point: x_last,
+                             poly: &set.permutation_product_poly,
+                             blind: set.permutation_product_blind,
 diff --git a/halo2_proofs/src/plonk/prover.rs b/halo2_proofs/src/plonk/prover.rs
-index a0621ff..b7aca84 100644
+index a0621ff..015490b 100644
 --- a/halo2_proofs/src/plonk/prover.rs
 +++ b/halo2_proofs/src/plonk/prover.rs
-@@ -20,7 +20,7 @@ use crate::{
+@@ -6,8 +6,8 @@ use std::ops::RangeTo;
+ 
+ use super::{
+     circuit::{
+-        Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner, Instance,
+-        Selector,
++        Advice, Any, Assignment, Circuit, Column, ColumnType, ConstraintSystem, Fixed,
++        FloorPlanner, Instance, Selector,
+     },
+     lookup, permutation, vanishing, ChallengeBeta, ChallengeGamma, ChallengeTheta, ChallengeX,
+     ChallengeY, Error, ProvingKey,
+@@ -19,8 +19,8 @@ use crate::{
+     poly::{
          self,
          commitment::{Blind, Params},
-         multiopen::{self, ProverQuery},
+-        multiopen::{self, ProverQuery},
 -        Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial,
-+        Coeff, LagrangeCoeff, Polynomial,
++        multiopen::{self, ColumnQuery},
++        Coeff, LagrangeCoeff, Polynomial, Rotation,
      },
  };
  use crate::{
-@@ -70,7 +70,6 @@ pub fn create_proof<
+@@ -68,9 +68,8 @@ pub fn create_proof<
+     let meta = &pk.vk.cs;
+ 
      struct InstanceSingle<C: CurveAffine> {
-         pub instance_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-         pub instance_polys: Vec<Polynomial<C::Scalar, Coeff>>,
+-        pub instance_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
+-        pub instance_polys: Vec<Polynomial<C::Scalar, Coeff>>,
 -        pub instance_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
++        pub instance_values: Vec<poly::Column<'static, C::Scalar, LagrangeCoeff>>,
++        pub instance_polys: Vec<poly::Column<'static, C::Scalar, Coeff>>,
      }
  
      let instance: Vec<InstanceSingle<C>> = instances
-@@ -112,15 +111,9 @@ pub fn create_proof<
+@@ -87,13 +86,13 @@ pub fn create_proof<
+                     for (poly, value) in poly.iter_mut().zip(values.iter()) {
+                         *poly = *value;
+                     }
+-                    Ok(poly)
++                    Ok(pk.store(poly)?)
                  })
-                 .collect();
+                 .collect::<Result<Vec<_>, _>>()?;
+             let instance_commitments_projective: Vec<_> = instance_values
+                 .iter()
+-                .map(|poly| params.commit_lagrange(poly, Blind::default()))
+-                .collect();
++                .map(|poly| Ok(params.commit_lagrange(&*poly.load()?, Blind::default())))
++                .collect::<Result<_, Error>>()?;
+             let mut instance_commitments =
+                 vec![C::identity(); instance_commitments_projective.len()];
+             C::Curve::batch_normalize(&instance_commitments_projective, &mut instance_commitments);
+@@ -106,33 +105,23 @@ pub fn create_proof<
  
+             let instance_polys: Vec<_> = instance_values
+                 .iter()
+-                .map(|poly| {
+-                    let lagrange_vec = domain.lagrange_from_vec(poly.to_vec());
+-                    domain.lagrange_to_coeff(lagrange_vec)
+-                })
+-                .collect();
+-
 -            let instance_cosets: Vec<_> = instance_polys
 -                .iter()
 -                .map(|poly| domain.coeff_to_extended(poly.clone()))
 -                .collect();
--
++                .map(|poly| Ok(pk.store(domain.lagrange_to_coeff(poly.load()?.into_owned()))?))
++                .collect::<Result<_, Error>>()?;
+ 
              Ok(InstanceSingle {
                  instance_values,
                  instance_polys,
@@ -567,11 +1304,13 @@ index a0621ff..b7aca84 100644
              })
          })
          .collect::<Result<Vec<_>, _>>()?;
-@@ -128,11 +121,10 @@ pub fn create_proof<
+ 
      struct AdviceSingle<C: CurveAffine> {
-         pub advice_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-         pub advice_polys: Vec<Polynomial<C::Scalar, Coeff>>,
+-        pub advice_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
+-        pub advice_polys: Vec<Polynomial<C::Scalar, Coeff>>,
 -        pub advice_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
++        pub advice_values: Vec<poly::Column<'static, C::Scalar, LagrangeCoeff>>,
++        pub advice_polys: Vec<poly::Column<'static, C::Scalar, Coeff>>,
          pub advice_blinds: Vec<Blind<C::Scalar>>,
      }
  
@@ -580,15 +1319,57 @@ index a0621ff..b7aca84 100644
          .iter()
          .zip(instances.iter())
          .map(|(circuit, instances)| -> Result<AdviceSingle<C>, Error> {
-@@ -322,15 +314,9 @@ pub fn create_proof<
-                 .map(|poly| domain.lagrange_to_coeff(poly))
-                 .collect();
+@@ -288,14 +277,15 @@ pub fn create_proof<
+                 meta.constants.clone(),
+             )?;
  
--            let advice_cosets: Vec<_> = advice_polys
--                .iter()
--                .map(|poly| domain.coeff_to_extended(poly.clone()))
+-            let mut advice = batch_invert_assigned(witness.advice);
+-
+-            // Add blinding factors to advice columns
+-            for advice in &mut advice {
+-                for cell in &mut advice[unusable_rows_start..] {
+-                    *cell = C::Scalar::random(&mut rng);
+-                }
+-            }
++            let advice = batch_invert_assigned(witness.advice)
++                .map(|mut advice| {
++                    // Add blinding factors to advice columns
++                    for cell in &mut advice[unusable_rows_start..] {
++                        *cell = C::Scalar::random(&mut rng);
++                    }
++                    pk.store(advice)
++                })
++                .collect::<Result<Vec<_>, _>>()?;
+ 
+             // Compute commitments to advice column polynomials
+             let advice_blinds: Vec<_> = advice
+@@ -305,8 +295,8 @@ pub fn create_proof<
+             let advice_commitments_projective: Vec<_> = advice
+                 .iter()
+                 .zip(advice_blinds.iter())
+-                .map(|(poly, blind)| params.commit_lagrange(poly, *blind))
+-                .collect();
++                .map(|(poly, blind)| Ok(params.commit_lagrange(&*poly.load()?, *blind)))
++                .collect::<Result<_, Error>>()?;
+             let mut advice_commitments = vec![C::identity(); advice_commitments_projective.len()];
+             C::Curve::batch_normalize(&advice_commitments_projective, &mut advice_commitments);
+             let advice_commitments = advice_commitments;
+@@ -317,20 +307,13 @@ pub fn create_proof<
+             }
+ 
+             let advice_polys: Vec<_> = advice
+-                .clone()
+-                .into_iter()
+-                .map(|poly| domain.lagrange_to_coeff(poly))
 -                .collect();
 -
+-            let advice_cosets: Vec<_> = advice_polys
+                 .iter()
+-                .map(|poly| domain.coeff_to_extended(poly.clone()))
+-                .collect();
++                .map(|poly| Ok(pk.store(domain.lagrange_to_coeff(poly.load()?.into_owned()))?))
++                .collect::<Result<_, Error>>()?;
+ 
              Ok(AdviceSingle {
                  advice_values: advice,
                  advice_polys,
@@ -596,34 +1377,34 @@ index a0621ff..b7aca84 100644
                  advice_blinds,
              })
          })
-@@ -343,7 +329,7 @@ pub fn create_proof<
+@@ -343,7 +326,7 @@ pub fn create_proof<
      let fixed_values: Vec<_> = pk
          .fixed_values
          .iter()
 -        .map(|poly| value_evaluator.register_poly(poly.clone()))
-+        .map(|poly| value_evaluator.register_poly(poly))
++        .map(|poly| value_evaluator.register_poly(poly.borrowed()))
          .collect();
  
      // Register advice values with the polynomial evaluator.
-@@ -353,7 +339,7 @@ pub fn create_proof<
+@@ -353,7 +336,7 @@ pub fn create_proof<
              advice
                  .advice_values
                  .iter()
 -                .map(|poly| value_evaluator.register_poly(poly.clone()))
-+                .map(|poly| value_evaluator.register_poly(poly))
++                .map(|poly| value_evaluator.register_poly(poly.borrowed()))
                  .collect::<Vec<_>>()
          })
          .collect();
-@@ -365,7 +351,7 @@ pub fn create_proof<
+@@ -365,7 +348,7 @@ pub fn create_proof<
              instance
                  .instance_values
                  .iter()
 -                .map(|poly| value_evaluator.register_poly(poly.clone()))
-+                .map(|poly| value_evaluator.register_poly(poly))
++                .map(|poly| value_evaluator.register_poly(poly.borrowed()))
                  .collect::<Vec<_>>()
          })
          .collect();
-@@ -377,7 +363,7 @@ pub fn create_proof<
+@@ -377,7 +360,7 @@ pub fn create_proof<
      let fixed_cosets: Vec<_> = pk
          .fixed_cosets
          .iter()
@@ -632,7 +1413,7 @@ index a0621ff..b7aca84 100644
          .collect();
  
      // Register advice cosets with the polynomial evaluator.
-@@ -385,37 +371,43 @@ pub fn create_proof<
+@@ -385,37 +368,43 @@ pub fn create_proof<
          .iter()
          .map(|advice| {
              advice
@@ -642,7 +1423,7 @@ index a0621ff..b7aca84 100644
 -                .map(|poly| coset_evaluator.register_poly(poly.clone()))
 -                .collect::<Vec<_>>()
 +                .map(|poly| {
-+                    let coset = pk.store(domain.coeff_to_extended(poly.clone()))?;
++                    let coset = pk.extend(&*poly.load()?)?;
 +                    Ok(coset_evaluator.register_poly(coset))
 +                })
 +                .collect::<Result<Vec<_>, Error>>()
@@ -661,7 +1442,7 @@ index a0621ff..b7aca84 100644
 -                .map(|poly| coset_evaluator.register_poly(poly.clone()))
 -                .collect::<Vec<_>>()
 +                .map(|poly| {
-+                    let coset = pk.store(domain.coeff_to_extended(poly.clone()))?;
++                    let coset = pk.extend(&*poly.load()?)?;
 +                    Ok(coset_evaluator.register_poly(coset))
 +                })
 +                .collect::<Result<Vec<_>, Error>>()
@@ -688,7 +1469,7 @@ index a0621ff..b7aca84 100644
  
      // Sample theta challenge for keeping lookup columns linearly independent
      let theta: ChallengeTheta<_> = transcript.squeeze_challenge_scalar();
-@@ -452,6 +444,7 @@ pub fn create_proof<
+@@ -452,6 +441,7 @@ pub fn create_proof<
                  .collect()
          })
          .collect::<Result<Vec<_>, _>>()?;
@@ -696,7 +1477,7 @@ index a0621ff..b7aca84 100644
  
      // Sample beta challenge
      let beta: ChallengeBeta<_> = transcript.squeeze_challenge_scalar();
-@@ -480,6 +473,11 @@ pub fn create_proof<
+@@ -480,6 +470,11 @@ pub fn create_proof<
          })
          .collect::<Result<Vec<_>, _>>()?;
  
@@ -708,15 +1489,231 @@ index a0621ff..b7aca84 100644
      let lookups: Vec<Vec<lookup::prover::Committed<C, _>>> = lookups
          .into_iter()
          .map(|lookups| -> Result<Vec<_>, _> {
+@@ -502,7 +497,7 @@ pub fn create_proof<
+         .collect::<Result<Vec<_>, _>>()?;
+ 
+     // Commit to the vanishing argument's random polynomial for blinding h(x_3)
+-    let vanishing = vanishing::Argument::commit(params, domain, &mut rng, transcript)?;
++    let vanishing = vanishing::Argument::commit(params, pk, &mut rng, transcript)?;
+ 
+     // Obtain challenge for keeping all separate gates linearly independent
+     let y: ChallengeY<_> = transcript.squeeze_challenge_scalar();
+@@ -587,7 +582,7 @@ pub fn create_proof<
+     // Construct the vanishing argument's h(X) commitments
+     let vanishing = vanishing.construct(
+         params,
+-        domain,
++        pk,
+         coset_evaluator,
+         expressions,
+         y,
+@@ -600,59 +595,24 @@ pub fn create_proof<
+ 
+     // Compute and hash instance evals for each circuit instance
+     for instance in instance.iter() {
+-        // Evaluate polynomials at omega^i x
+-        let instance_evals: Vec<_> = meta
+-            .instance_queries
+-            .iter()
+-            .map(|&(column, at)| {
+-                eval_polynomial(
+-                    &instance.instance_polys[column.index()],
+-                    domain.rotate_omega(*x, at),
+-                )
+-            })
+-            .collect();
+-
+-        // Hash each instance column evaluation
+-        for eval in instance_evals.iter() {
+-            transcript.write_scalar(*eval)?;
++        for eval in eval_queries(pk, &meta.instance_queries, &instance.instance_polys, x)? {
++            transcript.write_scalar(eval)?;
+         }
+     }
+ 
+     // Compute and hash advice evals for each circuit instance
+     for advice in advice.iter() {
+-        // Evaluate polynomials at omega^i x
+-        let advice_evals: Vec<_> = meta
+-            .advice_queries
+-            .iter()
+-            .map(|&(column, at)| {
+-                eval_polynomial(
+-                    &advice.advice_polys[column.index()],
+-                    domain.rotate_omega(*x, at),
+-                )
+-            })
+-            .collect();
+-
+-        // Hash each advice column evaluation
+-        for eval in advice_evals.iter() {
+-            transcript.write_scalar(*eval)?;
++        for eval in eval_queries(pk, &meta.advice_queries, &advice.advice_polys, x)? {
++            transcript.write_scalar(eval)?;
+         }
+     }
+ 
+     // Compute and hash fixed evals (shared across all circuit instances)
+-    let fixed_evals: Vec<_> = meta
+-        .fixed_queries
+-        .iter()
+-        .map(|&(column, at)| {
+-            eval_polynomial(&pk.fixed_polys[column.index()], domain.rotate_omega(*x, at))
+-        })
+-        .collect();
+-
+-    // Hash each fixed column evaluation
+-    for eval in fixed_evals.iter() {
+-        transcript.write_scalar(*eval)?;
++    for eval in eval_queries(pk, &meta.fixed_queries, &pk.fixed_polys, x)? {
++        transcript.write_scalar(eval)?;
+     }
+ 
+-    let vanishing = vanishing.evaluate(x, xn, domain, transcript)?;
++    let vanishing = vanishing.evaluate(x, xn, pk, transcript)?;
+ 
+     // Evaluate common permutation data
+     pk.permutation.evaluate(x, transcript)?;
+@@ -686,7 +646,7 @@ pub fn create_proof<
+                         .cs
+                         .instance_queries
+                         .iter()
+-                        .map(move |&(column, at)| ProverQuery {
++                        .map(move |&(column, at)| ColumnQuery {
+                             point: domain.rotate_omega(*x, at),
+                             poly: &instance.instance_polys[column.index()],
+                             blind: Blind::default(),
+@@ -697,7 +657,7 @@ pub fn create_proof<
+                         .cs
+                         .advice_queries
+                         .iter()
+-                        .map(move |&(column, at)| ProverQuery {
++                        .map(move |&(column, at)| ColumnQuery {
+                             point: domain.rotate_omega(*x, at),
+                             poly: &advice.advice_polys[column.index()],
+                             blind: advice.advice_blinds[column.index()],
+@@ -711,7 +671,7 @@ pub fn create_proof<
+                 .cs
+                 .fixed_queries
+                 .iter()
+-                .map(|&(column, at)| ProverQuery {
++                .map(|&(column, at)| ColumnQuery {
+                     point: domain.rotate_omega(*x, at),
+                     poly: &pk.fixed_polys[column.index()],
+                     blind: Blind::default(),
+@@ -721,7 +681,31 @@ pub fn create_proof<
+         // We query the h(X) polynomial at x
+         .chain(vanishing.open(x));
+ 
+-    multiopen::create_proof(params, rng, transcript, instances).map_err(|_| Error::Opening)
++    multiopen::open(params, rng, transcript, instances).map_err(|_| Error::Opening)
++}
++
++/// Evaluates each of `queries` at the rotation of `x` that it asks for, reading each
++/// polynomial only once.
++fn eval_queries<C: CurveAffine, T: ColumnType>(
++    pk: &ProvingKey<C>,
++    queries: &[(Column<T>, Rotation)],
++    polys: &[poly::Column<'static, C::Scalar, Coeff>],
++    x: ChallengeX<C>,
++) -> Result<Vec<C::Scalar>, Error> {
++    let mut evals = vec![C::Scalar::ZERO; queries.len()];
++    for (index, poly) in polys.iter().enumerate() {
++        let mut loaded = None;
++        for (eval, (column, at)) in evals.iter_mut().zip(queries) {
++            if column.index() == index {
++                if loaded.is_none() {
++                    loaded = Some(poly.load()?);
++                }
++                let poly = loaded.as_ref().unwrap();
++                *eval = eval_polynomial(poly, pk.vk.domain.rotate_omega(*x, *at));
++            }
++        }
++    }
++    Ok(evals)
+ }
+ 
+ #[test]
 diff --git a/halo2_proofs/src/plonk/vanishing/prover.rs b/halo2_proofs/src/plonk/vanishing/prover.rs
-index 15b90f1..85452d1 100644
+index 15b90f1..aaad2b9 100644
 --- a/halo2_proofs/src/plonk/vanishing/prover.rs
 +++ b/halo2_proofs/src/plonk/vanishing/prover.rs
-@@ -71,15 +71,32 @@ impl<C: CurveAffine> Committed<C> {
+@@ -1,35 +1,35 @@
+-use std::iter;
++use std::{io, iter, path::Path};
+ 
+-use ff::Field;
++use ff::{Field, WithSmallOrderMulGroup};
+ use group::Curve;
+ use rand_core::RngCore;
+ 
+ use super::Argument;
+ use crate::{
+-    arithmetic::{eval_polynomial, CurveAffine},
+-    plonk::{ChallengeX, ChallengeY, Error},
++    arithmetic::{eval_polynomial, parallelize, CurveAffine},
++    plonk::{ChallengeX, ChallengeY, Error, ProvingKey},
+     poly::{
+         self,
+         commitment::{Blind, Params},
+-        multiopen::ProverQuery,
+-        Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial,
++        multiopen::ColumnQuery,
++        Coeff, Column, ColumnWriter, EvaluationDomain, ExtendedLagrangeCoeff,
+     },
+     transcript::{EncodedChallenge, TranscriptWrite},
+ };
+ 
+ pub(in crate::plonk) struct Committed<C: CurveAffine> {
+-    random_poly: Polynomial<C::Scalar, Coeff>,
++    random_poly: Column<'static, C::Scalar, Coeff>,
+     random_blind: Blind<C::Scalar>,
+ }
+ 
+ pub(in crate::plonk) struct Constructed<C: CurveAffine> {
+-    h_pieces: Vec<Polynomial<C::Scalar, Coeff>>,
++    h_pieces: Vec<Column<'static, C::Scalar, Coeff>>,
+     h_blinds: Vec<Blind<C::Scalar>>,
+     committed: Committed<C>,
+ }
+ 
+ pub(in crate::plonk) struct Evaluated<C: CurveAffine> {
+-    h_poly: Polynomial<C::Scalar, Coeff>,
++    h_poly: Column<'static, C::Scalar, Coeff>,
+     h_blind: Blind<C::Scalar>,
+     committed: Committed<C>,
+ }
+@@ -37,12 +37,12 @@ pub(in crate::plonk) struct Evaluated<C: CurveAffine> {
+ impl<C: CurveAffine> Argument<C> {
+     pub(in crate::plonk) fn commit<E: EncodedChallenge<C>, R: RngCore, T: TranscriptWrite<C, E>>(
+         params: &Params<C>,
+-        domain: &EvaluationDomain<C::Scalar>,
++        pk: &ProvingKey<C>,
+         mut rng: R,
+         transcript: &mut T,
+     ) -> Result<Committed<C>, Error> {
+         // Sample a random polynomial of degree n - 1
+-        let mut random_poly = domain.empty_coeff();
++        let mut random_poly = pk.vk.domain.empty_coeff();
+         for coeff in random_poly.iter_mut() {
+             *coeff = C::Scalar::random(&mut rng);
+         }
+@@ -54,7 +54,7 @@ impl<C: CurveAffine> Argument<C> {
+         transcript.write_point(c)?;
+ 
+         Ok(Committed {
+-            random_poly,
++            random_poly: pk.store(random_poly)?,
+             random_blind,
+         })
+     }
+@@ -70,29 +70,57 @@ impl<C: CurveAffine> Committed<C> {
+     >(
          self,
          params: &Params<C>,
-         domain: &EvaluationDomain<C::Scalar>,
+-        domain: &EvaluationDomain<C::Scalar>,
 -        evaluator: poly::Evaluator<Ev, C::Scalar, ExtendedLagrangeCoeff>,
++        pk: &ProvingKey<C>,
 +        evaluator: poly::Evaluator<'_, Ev, C::Scalar, ExtendedLagrangeCoeff>,
          expressions: impl Iterator<Item = poly::Ast<Ev, C::Scalar, ExtendedLagrangeCoeff>>,
          y: ChallengeY<C>,
@@ -726,30 +1723,173 @@ index 15b90f1..85452d1 100644
          // Evaluate the h(X) polynomial's constraint system expressions for the constraints provided
 -        let h_poly = poly::Ast::distribute_powers(expressions, *y); // Fold the gates together with the y challenge
 -        let h_poly = evaluator.evaluate(&h_poly, domain); // Evaluate the h(X) polynomial
+-
+-        // Divide by t(X) = X^{params.n} - 1.
+-        let h_poly = domain.divide_by_vanishing_poly(h_poly);
+-
+-        // Obtain final h(X) polynomial
+-        let h_poly = domain.extended_to_coeff(h_poly);
 +        let h_ast = poly::Ast::distribute_powers(expressions, *y); // Fold the gates together with the y challenge
-+        let h_poly = evaluator.evaluate(&h_ast, domain); // Evaluate the h(X) polynomial
++        let domain = &pk.vk.domain;
++        let h_pieces = match &pk.scratch {
++            Some(dir) => quotient_by_cosets(&evaluator, &h_ast, domain, dir)?,
++            None => {
++                let h_poly = evaluator.evaluate(&h_ast, domain); // Evaluate the h(X) polynomial
 +
-+        // snark-stream: evaluate it again with every coset in a scratch file, read a chunk
-+        // at a time, and check that nothing changes.
-+        if std::env::var("SS_CHECK_OOC").is_ok() {
++                // Divide by t(X) = X^{params.n} - 1.
++                let h_poly = domain.divide_by_vanishing_poly(h_poly);
++
++                // Obtain final h(X) polynomial
++                let h_poly = domain.extended_to_coeff(h_poly);
++
++                // Split h(X) up into pieces
++                h_poly
++                    .chunks_exact(params.n as usize)
++                    .map(|v| domain.coeff_from_vec(v.to_vec()).into())
++                    .collect::<Vec<_>>()
++            }
++        };
++
++        // snark-stream: compute it again from polynomials on disk, and check that nothing
++        // changes.
++        if pk.scratch.is_none() && std::env::var("SS_CHECK_OOC").is_ok() {
 +            let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
-+            let spilled = evaluator.spill(std::path::Path::new(&dir))?;
-+            assert_eq!(
-+                h_poly[..],
-+                spilled.evaluate(&h_ast, domain)[..],
-+                "SS_CHECK_OOC: the quotient differs with the cosets on disk"
-+            );
++            let dir = Path::new(&dir);
++            let on_disk = evaluator.spill(domain, dir)?;
++            let on_disk = quotient_by_cosets(&on_disk, &h_ast, domain, dir)?;
++            assert_eq!(h_pieces.len(), on_disk.len());
++            for (piece, on_disk) in h_pieces.iter().zip(&on_disk) {
++                assert_eq!(
++                    piece.load()?[..],
++                    on_disk.load()?[..],
++                    "SS_CHECK_OOC: the quotient differs when computed from disk"
++                );
++            }
 +            eprintln!(
-+                "SS_CHECK_OOC: out-of-core quotient == in-core, {} extended values",
-+                h_poly.len()
++                "SS_CHECK_OOC: out-of-core quotient == in-core, {} coefficients",
++                h_pieces.len() * params.n as usize
 +            );
 +        }
 +        drop(evaluator);
  
-         // Divide by t(X) = X^{params.n} - 1.
-         let h_poly = domain.divide_by_vanishing_poly(h_poly);
+-        // Split h(X) up into pieces
+-        let h_pieces = h_poly
+-            .chunks_exact(params.n as usize)
+-            .map(|v| domain.coeff_from_vec(v.to_vec()))
+-            .collect::<Vec<_>>();
+-        drop(h_poly);
+         let h_blinds: Vec<_> = h_pieces
+             .iter()
+             .map(|_| Blind(C::Scalar::random(&mut rng)))
+@@ -102,8 +130,8 @@ impl<C: CurveAffine> Committed<C> {
+         let h_commitments_projective: Vec<_> = h_pieces
+             .iter()
+             .zip(h_blinds.iter())
+-            .map(|(h_piece, blind)| params.commit(h_piece, *blind))
+-            .collect();
++            .map(|(h_piece, blind)| Ok(params.commit(&*h_piece.load()?, *blind)))
++            .collect::<io::Result<_>>()?;
+         let mut h_commitments = vec![C::identity(); h_commitments_projective.len()];
+         C::Curve::batch_normalize(&h_commitments_projective, &mut h_commitments);
+         let h_commitments = h_commitments;
+@@ -121,19 +149,62 @@ impl<C: CurveAffine> Committed<C> {
+     }
+ }
+ 
++/// The pieces of the quotient, computed one coset of the base domain at a time: that takes
++/// about two of the pieces in RAM, where the whole extended domain takes all of them.
++fn quotient_by_cosets<Ev: Copy + Send + Sync, F: WithSmallOrderMulGroup<3>>(
++    evaluator: &poly::Evaluator<'_, Ev, F, ExtendedLagrangeCoeff>,
++    h_ast: &poly::Ast<Ev, F, ExtendedLagrangeCoeff>,
++    domain: &EvaluationDomain<F>,
++    dir: &Path,
++) -> io::Result<Vec<Column<'static, F, Coeff>>> {
++    let remainders = (0..domain.quotient_cosets())
++        .map(|i| {
++            let values = evaluator.evaluate_on_coset(h_ast, domain, i);
++            let remainder = domain.coeff_from_vec(domain.divide_on_coset(values, i));
++            Column::store(remainder, Some(dir))
++        })
++        .collect::<io::Result<Vec<Column<'_, F, Coeff>>>>()?;
++
++    const CHUNK: usize = 1 << 13;
++    let n = remainders.first().map_or(0, Column::len);
++    let mut pieces = remainders
++        .iter()
++        .map(|_| ColumnWriter::new(dir))
++        .collect::<io::Result<Vec<_>>>()?;
++    let combine = domain.quotient_from_cosets();
++    for start in (0..n).step_by(CHUNK) {
++        let chunks = remainders
++            .iter()
++            .map(|remainder| remainder.window(start, CHUNK.min(n - start)))
++            .collect::<io::Result<Vec<_>>>()?;
++        for (piece, factors) in pieces.iter_mut().zip(&combine) {
++            let mut sum = vec![F::ZERO; chunks[0].len()];
++            parallelize(&mut sum, |sum, start| {
++                for (chunk, factor) in chunks.iter().zip(factors) {
++                    for (sum, value) in sum.iter_mut().zip(&chunk[start..]) {
++                        *sum += *value * factor;
++                    }
++                }
++            });
++            piece.append(&sum)?;
++        }
++    }
++    Ok(pieces.into_iter().map(ColumnWriter::finish).collect())
++}
++
+ impl<C: CurveAffine> Constructed<C> {
+     pub(in crate::plonk) fn evaluate<E: EncodedChallenge<C>, T: TranscriptWrite<C, E>>(
+         self,
+         x: ChallengeX<C>,
+         xn: C::Scalar,
+-        domain: &EvaluationDomain<C::Scalar>,
++        pk: &ProvingKey<C>,
+         transcript: &mut T,
+     ) -> Result<Evaluated<C>, Error> {
+-        let h_poly = self
+-            .h_pieces
+-            .iter()
+-            .rev()
+-            .fold(domain.empty_coeff(), |acc, eval| acc * xn + eval);
++        let mut h_poly = pk.vk.domain.empty_coeff();
++        for piece in self.h_pieces.iter().rev() {
++            h_poly = h_poly * xn + &*piece.load()?;
++        }
++        let h_poly = pk.store(h_poly)?;
+ 
+         let h_blind = self
+             .h_blinds
+@@ -141,7 +212,7 @@ impl<C: CurveAffine> Constructed<C> {
+             .rev()
+             .fold(Blind(C::Scalar::ZERO), |acc, eval| acc * Blind(xn) + *eval);
+ 
+-        let random_eval = eval_polynomial(&self.committed.random_poly, *x);
++        let random_eval = eval_polynomial(&self.committed.random_poly.load()?, *x);
+         transcript.write_scalar(random_eval)?;
+ 
+         Ok(Evaluated {
+@@ -156,14 +227,14 @@ impl<C: CurveAffine> Evaluated<C> {
+     pub(in crate::plonk) fn open(
+         &self,
+         x: ChallengeX<C>,
+-    ) -> impl Iterator<Item = ProverQuery<'_, C>> + Clone {
++    ) -> impl Iterator<Item = ColumnQuery<'_, C>> + Clone {
+         iter::empty()
+-            .chain(Some(ProverQuery {
++            .chain(Some(ColumnQuery {
+                 point: *x,
+                 poly: &self.h_poly,
+                 blind: self.h_blind,
+             }))
+-            .chain(Some(ProverQuery {
++            .chain(Some(ColumnQuery {
+                 point: *x,
+                 poly: &self.committed.random_poly,
+                 blind: self.committed.random_blind,
 diff --git a/halo2_proofs/src/poly.rs b/halo2_proofs/src/poly.rs
-index 9ae0889..dc4c24e 100644
+index 9ae0889..0ae5679 100644
 --- a/halo2_proofs/src/poly.rs
 +++ b/halo2_proofs/src/poly.rs
 @@ -11,11 +11,13 @@ use std::fmt::Debug;
@@ -762,28 +1902,74 @@ index 9ae0889..dc4c24e 100644
  mod evaluator;
  pub mod multiopen;
  
-+pub(crate) use column::Column;
++pub(crate) use column::{Column, ColumnWriter};
  pub use domain::*;
  pub(crate) use evaluator::*;
  
+@@ -134,31 +136,18 @@ impl<F, B> Polynomial<F, B> {
+ 
+ pub(crate) fn batch_invert_assigned<F: Field>(
+     assigned: Vec<Polynomial<Assigned<F>, LagrangeCoeff>>,
+-) -> Vec<Polynomial<F, LagrangeCoeff>> {
+-    let mut assigned_denominators: Vec<_> = assigned
+-        .iter()
+-        .map(|f| {
+-            f.iter()
+-                .map(|value| value.denominator())
+-                .collect::<Vec<_>>()
+-        })
+-        .collect();
+-
+-    assigned_denominators
+-        .iter_mut()
+-        .flat_map(|f| {
+-            f.iter_mut()
+-                // If the denominator is trivial, we can skip it, reducing the
+-                // size of the batch inversion.
+-                .filter_map(|d| d.as_mut())
+-        })
+-        .batch_invert();
+-
+-    assigned
+-        .iter()
+-        .zip(assigned_denominators)
+-        .map(|(poly, inv_denoms)| poly.invert(inv_denoms.into_iter().map(|d| d.unwrap_or(F::ONE))))
+-        .collect()
++) -> impl Iterator<Item = Polynomial<F, LagrangeCoeff>> {
++    // One at a time, so that a caller that puts them on disk has only one in RAM twice.
++    assigned.into_iter().map(|poly| {
++        let mut denominators: Vec<_> = poly.iter().map(|value| value.denominator()).collect();
++        denominators
++            .iter_mut()
++            // If the denominator is trivial, we can skip it, reducing the
++            // size of the batch inversion.
++            .filter_map(|d| d.as_mut())
++            .batch_invert();
++        poly.invert(denominators.into_iter().map(|d| d.unwrap_or(F::ONE)))
++    })
+ }
+ 
+ impl<F: Field> Polynomial<Assigned<F>, LagrangeCoeff> {
 diff --git a/halo2_proofs/src/poly/column.rs b/halo2_proofs/src/poly/column.rs
 new file mode 100644
-index 0000000..68c3897
+index 0000000..b9cb413
 --- /dev/null
 +++ b/halo2_proofs/src/poly/column.rs
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,311 @@
 +//! snark-stream: polynomials an evaluator reads from RAM or from a scratch file.
 +
 +use std::borrow::Cow;
 +use std::fs::File;
 +use std::io;
++use std::marker::PhantomData;
++use std::ops::Range;
 +use std::os::unix::fs::FileExt;
 +use std::path::Path;
 +use std::sync::Arc;
 +
-+use group::ff::PrimeField;
++use group::ff::{PrimeField, WithSmallOrderMulGroup};
 +
-+use super::{Basis, Polynomial};
++use super::{Basis, Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial};
 +
 +/// Values converted per read or write, so that moving a polynomial does not hold a second
 +/// full copy of it as bytes.
@@ -834,45 +2020,125 @@ index 0000000..68c3897
 +}
 +
 +impl<F: PrimeField, B: Basis> Column<'_, F, B> {
-+    /// Keep `poly` in a scratch file in `dir`, or in RAM if there is no `dir`.
-+    pub(crate) fn store(poly: Polynomial<F, B>, dir: Option<&Path>) -> io::Result<Self> {
-+        match dir {
-+            Some(dir) => Self::spill(&poly, dir),
-+            None => Ok(poly.into()),
++    /// The whole polynomial, read back if it is on disk.
++    pub(crate) fn load(&self) -> io::Result<Cow<'_, Polynomial<F, B>>> {
++        match self {
++            Column::Resident(poly) => Ok(Cow::Borrowed(poly)),
++            Column::Spilled { file, len } => Ok(Cow::Owned(Polynomial {
++                values: read_window(file, 0..*len, 0, *len)?,
++                _marker: PhantomData,
++            })),
 +        }
 +    }
 +
-+    pub(crate) fn spill(poly: &Polynomial<F, B>, dir: &Path) -> io::Result<Self> {
++    /// `count` values from index `start` on.
++    pub(crate) fn window(&self, start: usize, count: usize) -> io::Result<Vec<F>> {
++        match self {
++            Column::Resident(poly) => Ok(poly[start..][..count].to_vec()),
++            Column::Spilled { file, len } => read_window(file, 0..*len, start, count),
++        }
++    }
++}
++
++impl<F: PrimeField, B: Basis> Column<'static, F, B> {
++    /// Keep `poly` in a scratch file in `dir`, or in RAM if there is no `dir`.
++    pub(crate) fn store(poly: Polynomial<F, B>, dir: Option<&Path>) -> io::Result<Self> {
++        match dir {
++            Some(dir) => {
++                let mut writer = ColumnWriter::new(dir)?;
++                writer.append(&poly)?;
++                Ok(writer.finish())
++            }
++            None => Ok(poly.into()),
++        }
++    }
++}
++
++impl<F: WithSmallOrderMulGroup<3>> Column<'static, F, ExtendedLagrangeCoeff> {
++    /// The evaluations of `poly` over the extended domain. On disk they are kept one
++    /// coset of the base domain after the other, and only for as many cosets as determine
++    /// the quotient; this never takes more memory than twice `poly`.
++    pub(crate) fn extend(
++        domain: &EvaluationDomain<F>,
++        poly: &Polynomial<F, Coeff>,
++        dir: Option<&Path>,
++    ) -> io::Result<Self> {
++        let dir = match dir {
++            Some(dir) => dir,
++            None => return Ok(domain.coeff_to_extended(poly.clone()).into()),
++        };
++        let mut writer = ColumnWriter::new(dir)?;
++        for coset in 0..domain.quotient_cosets() {
++            writer.append(&domain.coeff_to_coset(poly.to_vec(), coset))?;
++        }
++        Ok(writer.finish())
++    }
++
++    /// The cosets of a polynomial that is in RAM, as [`Column::extend`] keeps them.
++    pub(crate) fn spill(
++        domain: &EvaluationDomain<F>,
++        poly: &Polynomial<F, ExtendedLagrangeCoeff>,
++        dir: &Path,
++    ) -> io::Result<Self> {
++        let mut writer = ColumnWriter::new(dir)?;
++        for coset in 0..domain.quotient_cosets() {
++            let values = poly.iter().skip(coset).step_by(domain.extension_factor());
++            writer.append(&values.copied().collect::<Vec<_>>())?;
++        }
++        Ok(writer.finish())
++    }
++}
++
++/// Writes a polynomial to a new scratch file, front to back.
++pub(crate) struct ColumnWriter {
++    file: File,
++    len: usize,
++}
++
++impl ColumnWriter {
++    pub(crate) fn new(dir: &Path) -> io::Result<Self> {
 +        let file = scratch_file(dir)?;
++        Ok(ColumnWriter { file, len: 0 })
++    }
++
++    pub(crate) fn append<F: PrimeField>(&mut self, values: &[F]) -> io::Result<()> {
 +        let width = F::Repr::default().as_ref().len();
-+        let mut buf = vec![0u8; poly.len().min(CHUNK) * width];
-+        for (n, values) in poly.chunks(CHUNK).enumerate() {
++        let mut buf = vec![0u8; values.len().min(CHUNK) * width];
++        for values in values.chunks(CHUNK) {
 +            let bytes = &mut buf[..values.len() * width];
 +            for (value, record) in values.iter().zip(bytes.chunks_exact_mut(width)) {
 +                record.copy_from_slice(value.to_repr().as_ref());
 +            }
-+            write_back_at(&file, bytes, (n * CHUNK * width) as u64)?;
++            write_back_at(&self.file, bytes, (self.len * width) as u64)?;
++            self.len += values.len();
 +        }
-+        Ok(Column::Spilled {
-+            file: Arc::new(file),
-+            len: poly.len(),
-+        })
++        Ok(())
++    }
++
++    pub(crate) fn finish<F: PrimeField, B: Basis>(self) -> Column<'static, F, B> {
++        Column::Spilled {
++            file: Arc::new(self.file),
++            len: self.len,
++        }
 +    }
 +}
 +
-+/// `count` of the `len` values in `file` from index `start` on, wrapping around at the end.
++/// `count` of the values that `file` has at `range`, from index `start` within it on,
++/// wrapping around at the end.
 +pub(crate) fn read_window<F: PrimeField>(
 +    file: &File,
-+    len: usize,
++    range: Range<usize>,
 +    start: usize,
 +    count: usize,
 +) -> io::Result<Vec<F>> {
++    let len = range.len();
 +    let mut out = Vec::with_capacity(count);
-+    let mut cur = start % len;
++    let mut cur = start;
 +    while out.len() < count {
++        cur %= len;
 +        let run = (count - out.len()).min(len - cur);
-+        read_into(file, cur, run, &mut out)?;
-+        cur = (cur + run) % len;
++        read_into(file, range.start + cur, run, &mut out)?;
++        cur += run;
 +    }
 +    Ok(out)
 +}
@@ -984,7 +2250,7 @@ index 0000000..68c3897
 +            *value = pallas::Base::random(OsRng);
 +        }
 +        let len = poly.len();
-+        let file = match Column::spill(&poly, &std::env::temp_dir()).unwrap() {
++        let file = match Column::store(poly.clone(), Some(&std::env::temp_dir())).unwrap() {
 +            Column::Spilled { file, .. } => file,
 +            Column::Resident(_) => unreachable!(),
 +        };
@@ -996,19 +2262,192 @@ index 0000000..68c3897
 +            (len + 1, len),
 +        ] {
 +            let expected: Vec<_> = (0..count).map(|i| poly[(start + i) % len]).collect();
-+            let window: Vec<pallas::Base> = read_window(&file, len, start, count).unwrap();
++            let window: Vec<pallas::Base> = read_window(&file, 0..len, start, count).unwrap();
 +            assert_eq!(window, expected);
 +        }
 +    }
 +}
+diff --git a/halo2_proofs/src/poly/commitment.rs b/halo2_proofs/src/poly/commitment.rs
+index aff4ed6..d83eaf1 100644
+--- a/halo2_proofs/src/poly/commitment.rs
++++ b/halo2_proofs/src/poly/commitment.rs
+@@ -117,16 +117,7 @@ impl<C: CurveAffine> Params<C> {
+     /// slice of coefficients. The commitment will be blinded by the blinding
+     /// factor `r`.
+     pub fn commit(&self, poly: &Polynomial<C::Scalar, Coeff>, r: Blind<C::Scalar>) -> C::Curve {
+-        let mut tmp_scalars = Vec::with_capacity(poly.len() + 1);
+-        let mut tmp_bases = Vec::with_capacity(poly.len() + 1);
+-
+-        tmp_scalars.extend(poly.iter());
+-        tmp_scalars.push(r.0);
+-
+-        tmp_bases.extend(self.g.iter());
+-        tmp_bases.push(self.w);
+-
+-        best_multiexp::<C>(&tmp_scalars, &tmp_bases)
++        best_multiexp::<C>(poly, &self.g) + self.w * r.0
+     }
+ 
+     /// This commits to a polynomial using its evaluations over the $2^k$ size
+@@ -137,16 +128,7 @@ impl<C: CurveAffine> Params<C> {
+         poly: &Polynomial<C::Scalar, LagrangeCoeff>,
+         r: Blind<C::Scalar>,
+     ) -> C::Curve {
+-        let mut tmp_scalars = Vec::with_capacity(poly.len() + 1);
+-        let mut tmp_bases = Vec::with_capacity(poly.len() + 1);
+-
+-        tmp_scalars.extend(poly.iter());
+-        tmp_scalars.push(r.0);
+-
+-        tmp_bases.extend(self.g_lagrange.iter());
+-        tmp_bases.push(self.w);
+-
+-        best_multiexp::<C>(&tmp_scalars, &tmp_bases)
++        best_multiexp::<C>(poly, &self.g_lagrange) + self.w * r.0
+     }
+ 
+     /// Generates an empty multiscalar multiplication struct using the
+diff --git a/halo2_proofs/src/poly/commitment/prover.rs b/halo2_proofs/src/poly/commitment/prover.rs
+index 6ded02b..16a2fd0 100644
+--- a/halo2_proofs/src/poly/commitment/prover.rs
++++ b/halo2_proofs/src/poly/commitment/prover.rs
+@@ -9,7 +9,7 @@ use crate::arithmetic::{
+ use crate::transcript::{EncodedChallenge, TranscriptWrite};
+ 
+ use group::Curve;
+-use std::io;
++use std::{borrow::Cow, io};
+ 
+ /// Create a polynomial commitment opening proof for the polynomial defined
+ /// by the coefficients `px`, the blinding factor `blind` used for the
+@@ -92,9 +92,10 @@ pub fn create_proof<
+         }
+     }
+ 
+-    // Initialize the vector `G'` from the URS. We'll be progressively collapsing
+-    // this vector into smaller and smaller vectors until it is of length 1.
+-    let mut g_prime = params.g.clone();
++    // The vector `G'`. We'll be progressively collapsing this vector into smaller and
++    // smaller vectors until it is of length 1. It starts as the URS, so copy no more than
++    // the half that is left after the first round.
++    let mut g_prime = Cow::Borrowed(&params.g[..]);
+ 
+     // Perform the inner product argument, round by round.
+     for j in 0..params.k {
+@@ -133,8 +134,19 @@ pub fn create_proof<
+         b.truncate(half);
+ 
+         // Collapse `G'`
+-        parallel_generator_collapse(&mut g_prime, u_j);
+-        g_prime.truncate(half);
++        g_prime = Cow::Owned(match g_prime {
++            Cow::Borrowed(g) => {
++                let mut lo = g[..half].to_vec();
++                parallel_generator_collapse(&mut lo, &g[half..], u_j);
++                lo
++            }
++            Cow::Owned(mut g) => {
++                let (lo, hi) = g.split_at_mut(half);
++                parallel_generator_collapse(lo, hi, u_j);
++                g.truncate(half);
++                g
++            }
++        });
+ 
+         // Update randomness (the synthetic blinding factor at the end)
+         f += &(l_j_randomness * &u_j_inv);
+@@ -151,10 +163,7 @@ pub fn create_proof<
+     Ok(())
+ }
+ 
+-fn parallel_generator_collapse<C: CurveAffine>(g: &mut [C], challenge: C::Scalar) {
+-    let len = g.len() / 2;
+-    let (g_lo, g_hi) = g.split_at_mut(len);
+-
++fn parallel_generator_collapse<C: CurveAffine>(g_lo: &mut [C], g_hi: &[C], challenge: C::Scalar) {
+     parallelize(g_lo, |g_lo, start| {
+         let g_hi = &g_hi[start..];
+         let mut tmp = Vec::with_capacity(g_lo.len());
 diff --git a/halo2_proofs/src/poly/domain.rs b/halo2_proofs/src/poly/domain.rs
-index bf03c1c..8417b5e 100644
+index bf03c1c..dbd97e7 100644
 --- a/halo2_proofs/src/poly/domain.rs
 +++ b/halo2_proofs/src/poly/domain.rs
-@@ -382,6 +382,11 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
+@@ -2,7 +2,7 @@
+ //! domain that is of a suitable size for the application.
+ 
+ use crate::{
+-    arithmetic::{best_fft, parallelize},
++    arithmetic::{best_fft, lagrange_interpolate, parallelize},
+     plonk::Assigned,
+ };
+ 
+@@ -382,6 +382,74 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
          });
      }
  
++    /// How many cosets of the base domain it takes to determine the quotient polynomial.
++    /// Coset `i` is the points `i`, `i + e`, `i + 2e`, ... of the extended domain, where
++    /// `e` is [`Self::extension_factor`].
++    pub(crate) fn quotient_cosets(&self) -> usize {
++        self.quotient_poly_degree as usize
++    }
++
++    /// The first point of coset `i`, which is what sets it off from the base domain.
++    pub(crate) fn coset_shift(&self, i: usize) -> F {
++        self.g_coset * self.extended_omega.pow_vartime([i as u64])
++    }
++
++    /// The evaluations over coset `i` of the polynomial with coefficients `a`.
++    pub(crate) fn coeff_to_coset(&self, mut a: Vec<F>, i: usize) -> Vec<F> {
++        assert_eq!(a.len(), 1 << self.k);
++        Self::distribute_powers(&mut a, self.coset_shift(i));
++        best_fft(&mut a, self.omega, self.k);
++        a
++    }
++
++    /// Divides the polynomial with evaluations `a` over coset `i` by the vanishing
++    /// polynomial, which is constant there, and returns the coefficients of the
++    /// polynomial of degree below $2^k$ that agrees with the result on the coset.
++    pub(crate) fn divide_on_coset(&self, mut a: Vec<F>, i: usize) -> Vec<F> {
++        assert_eq!(a.len(), 1 << self.k);
++        let divisor = self.ifft_divisor * self.t_evaluations[i];
++        Self::ifft(&mut a, self.omega_inv, self.k, divisor);
++        // The shift is a root of unity, and so not zero.
++        Self::distribute_powers(&mut a, self.coset_shift(i).invert().unwrap());
++        a
++    }
++
++    /// How to get the quotient $\sum_j X^{jn} h_j(X)$ from its remainders $r_i(X)$ on the
++    /// cosets: $h_j$ is the sum over `i` of $r_i$ times entry `[j][i]`.
++    pub(crate) fn quotient_from_cosets(&self) -> Vec<Vec<F>> {
++        let cosets = self.quotient_cosets();
++        // On coset i, X^n is the constant points[i], so there r_i = \sum_j points[i]^j h_j.
++        let points: Vec<_> = (0..cosets)
++            .map(|i| self.coset_shift(i).pow_vartime([self.n]))
++            .collect();
++        let columns: Vec<_> = (0..cosets)
++            .map(|i| {
++                let mut evals = vec![F::ZERO; cosets];
++                evals[i] = F::ONE;
++                lagrange_interpolate(&points, &evals)
++            })
++            .collect();
++        (0..cosets)
++            .map(|j| columns.iter().map(|column| column[j]).collect())
++            .collect()
++    }
++
++    /// Multiplies `a[i]` by `base^i`.
++    fn distribute_powers(a: &mut [F], base: F) {
++        parallelize(a, |a, start| {
++            let mut power = base.pow_vartime([start as u64]);
++            for a in a {
++                *a *= &power;
++                power *= &base;
++            }
++        });
++    }
++
 +    /// How many times larger the extended domain is.
 +    pub(crate) fn extension_factor(&self) -> usize {
 +        1 << (self.extended_k - self.k)
@@ -1018,7 +2457,7 @@ index bf03c1c..8417b5e 100644
      pub fn extended_len(&self) -> usize {
          1 << self.extended_k
 diff --git a/halo2_proofs/src/poly/evaluator.rs b/halo2_proofs/src/poly/evaluator.rs
-index 16f0225..54a27b7 100644
+index 16f0225..0145746 100644
 --- a/halo2_proofs/src/poly/evaluator.rs
 +++ b/halo2_proofs/src/poly/evaluator.rs
 @@ -10,7 +10,8 @@ use ff::WithSmallOrderMulGroup;
@@ -1080,37 +2519,30 @@ index 16f0225..54a27b7 100644
  
          AstLeaf {
              index,
-@@ -125,6 +131,25 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
-         }
-     }
- 
-+    /// The same context with every polynomial in a scratch file in `dir`.
-+    pub(crate) fn spill(&self, dir: &std::path::Path) -> std::io::Result<Evaluator<'_, E, F, B>>
-+    where
-+        E: Copy,
-+        F: WithSmallOrderMulGroup<3>,
-+    {
-+        Ok(Evaluator {
-+            polys: self
-+                .polys
-+                .iter()
-+                .map(|column| match column {
-+                    Column::Resident(poly) => Column::spill(poly, dir),
-+                    Column::Spilled { .. } => Ok(column.borrowed()),
-+                })
-+                .collect::<Result<_, _>>()?,
-+            _context: self._context,
-+        })
-+    }
-+
-     /// Evaluates the given polynomial operation against this context.
-     pub(crate) fn evaluate(
-         &self,
-@@ -138,14 +163,19 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
+@@ -138,14 +144,39 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
      {
          // We're working in a single basis, so all polynomials are the same length.
          let poly_len = self.polys.first().unwrap().len();
 -        let (chunk_size, _num_chunks) = get_chunk_params(poly_len);
++        let mut result = B::empty_poly(domain);
++        self.evaluate_into(ast, domain, poly_len, None, &mut result);
++        result
++    }
++
++    /// Evaluates the given polynomial operation, on one coset only if there is one given,
++    /// for a result of `poly_len` values.
++    fn evaluate_into(
++        &self,
++        ast: &Ast<E, F, B>,
++        domain: &EvaluationDomain<F>,
++        poly_len: usize,
++        coset: Option<usize>,
++        result: &mut [F],
++    ) where
++        E: Copy + Send + Sync,
++        F: WithSmallOrderMulGroup<3>,
++        B: BasisOps,
++    {
 +        let (mut chunk_size, _num_chunks) = get_chunk_params(poly_len);
 +        if self.polys.iter().any(Column::is_spilled) {
 +            // Each thread holds a few chunks at once, which should not add up to more
@@ -1121,6 +2553,7 @@ index 16f0225..54a27b7 100644
          struct AstContext<'a, F: Field, B: Basis> {
              domain: &'a EvaluationDomain<F>,
              poly_len: usize,
++            coset: Option<usize>,
              chunk_size: usize,
              chunk_index: usize,
 -            polys: &'a [Polynomial<F, B>],
@@ -1128,8 +2561,97 @@ index 16f0225..54a27b7 100644
          }
  
          fn recurse<E, F: WithSmallOrderMulGroup<3>, B: BasisOps>(
-@@ -461,11 +491,26 @@ pub(crate) trait BasisOps: Basis {
+@@ -155,6 +186,7 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
+             match ast {
+                 Ast::Poly(leaf) => B::get_chunk_of_rotated(
+                     ctx.domain,
++                    ctx.coset,
+                     ctx.chunk_size,
+                     ctx.chunk_index,
+                     &ctx.polys[leaf.index],
+@@ -196,6 +228,7 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
+                 ),
+                 Ast::LinearTerm(scalar) => B::linear_term(
+                     ctx.domain,
++                    ctx.coset,
+                     ctx.poly_len,
+                     ctx.chunk_size,
+                     ctx.chunk_index,
+@@ -209,13 +242,13 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
+ 
+         // Apply `ast` to each chunk in parallel, writing the result into an output
+         // polynomial.
+-        let mut result = B::empty_poly(domain);
+         multicore::scope(|scope| {
+             for (chunk_index, out) in result.chunks_mut(chunk_size).enumerate() {
+                 scope.spawn(move |_| {
+                     let ctx = AstContext {
+                         domain,
+                         poly_len,
++                        coset,
+                         chunk_size,
+                         chunk_index,
+                         polys: &self.polys,
+@@ -224,8 +257,46 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
+                 });
+             }
+         });
++    }
++}
++
++impl<'a, E: Copy + Send + Sync, F: WithSmallOrderMulGroup<3>>
++    Evaluator<'a, E, F, ExtendedLagrangeCoeff>
++{
++    /// Evaluates the given polynomial operation on one coset of the base domain.
++    pub(crate) fn evaluate_on_coset(
++        &self,
++        ast: &Ast<E, F, ExtendedLagrangeCoeff>,
++        domain: &EvaluationDomain<F>,
++        coset: usize,
++    ) -> Vec<F> {
++        let mut result = vec![F::ZERO; domain.extended_len() / domain.extension_factor()];
++        let len = result.len();
++        self.evaluate_into(ast, domain, len, Some(coset), &mut result);
+         result
+     }
++
++    /// The same context with every polynomial in a scratch file in `dir`.
++    pub(crate) fn spill(
++        &self,
++        domain: &EvaluationDomain<F>,
++        dir: &std::path::Path,
++    ) -> std::io::Result<Evaluator<'_, E, F, ExtendedLagrangeCoeff>> {
++        Ok(Evaluator {
++            polys: self
++                .polys
++                .iter()
++                .map(|column| match column {
++                    Column::Resident(poly) => Column::spill(domain, poly, dir),
++                    Column::Spilled { file, len } => Ok(Column::Spilled {
++                        file: file.clone(),
++                        len: *len,
++                    }),
++                })
++                .collect::<Result<_, _>>()?,
++            _context: self._context,
++        })
++    }
+ }
+ 
+ /// Struct representing the [`Ast::Mul`] case.
+@@ -452,6 +523,7 @@ pub(crate) trait BasisOps: Basis {
+     ) -> Vec<F>;
+     fn linear_term<F: WithSmallOrderMulGroup<3>>(
          domain: &EvaluationDomain<F>,
++        coset: Option<usize>,
+         poly_len: usize,
+         chunk_size: usize,
+         chunk_index: usize,
+@@ -459,13 +531,29 @@ pub(crate) trait BasisOps: Basis {
+     ) -> Vec<F>;
+     fn get_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
+         domain: &EvaluationDomain<F>,
++        coset: Option<usize>,
          chunk_size: usize,
          chunk_index: usize,
 -        poly: &Polynomial<F, Self>,
@@ -1138,26 +2660,37 @@ index 16f0225..54a27b7 100644
      ) -> Vec<F>;
  }
  
-+/// The chunk with index `chunk_index` of the polynomial in `file`, rotated left by
-+/// `rotation` places.
++/// The chunk with index `chunk_index` of the values that `file` has at `range`, rotated
++/// left by `rotation` places.
 +fn read_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
 +    file: &std::fs::File,
-+    len: usize,
-+    rotation: i64,
++    range: std::ops::Range<usize>,
++    rotation: Rotation,
 +    chunk_size: usize,
 +    chunk_index: usize,
 +) -> Vec<F> {
 +    let start = chunk_size * chunk_index;
-+    let rotation = rotation.rem_euclid(len as i64) as usize;
-+    let count = cmp::min(chunk_size, len - start);
-+    read_window(file, len, start + rotation, count).expect("cannot read back a scratch file")
++    let count = cmp::min(chunk_size, range.len() - start);
++    let rotation = i64::from(rotation.0).rem_euclid(range.len() as i64) as usize;
++    read_window(file, range, start + rotation, count).expect("cannot read back a scratch file")
 +}
 +
  impl BasisOps for Coeff {
      fn empty_poly<F: WithSmallOrderMulGroup<3>>(
          domain: &EvaluationDomain<F>,
-@@ -512,7 +557,7 @@ impl BasisOps for Coeff {
+@@ -488,6 +576,7 @@ impl BasisOps for Coeff {
+ 
+     fn linear_term<F: WithSmallOrderMulGroup<3>>(
          _: &EvaluationDomain<F>,
++        _: Option<usize>,
+         poly_len: usize,
+         chunk_size: usize,
+         chunk_index: usize,
+@@ -510,9 +599,10 @@ impl BasisOps for Coeff {
+ 
+     fn get_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
+         _: &EvaluationDomain<F>,
++        _: Option<usize>,
          _: usize,
          _: usize,
 -        _: &Polynomial<F, Self>,
@@ -1165,8 +2698,19 @@ index 16f0225..54a27b7 100644
          _: Rotation,
      ) -> Vec<F> {
          panic!("Can't rotate polynomials in the standard basis")
-@@ -558,10 +603,15 @@ impl BasisOps for LagrangeCoeff {
+@@ -537,6 +627,7 @@ impl BasisOps for LagrangeCoeff {
+ 
+     fn linear_term<F: WithSmallOrderMulGroup<3>>(
+         domain: &EvaluationDomain<F>,
++        _: Option<usize>,
+         poly_len: usize,
+         chunk_size: usize,
+         chunk_index: usize,
+@@ -556,12 +647,18 @@ impl BasisOps for LagrangeCoeff {
+ 
+     fn get_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
          _: &EvaluationDomain<F>,
++        _: Option<usize>,
          chunk_size: usize,
          chunk_index: usize,
 -        poly: &Polynomial<F, Self>,
@@ -1177,14 +2721,41 @@ index 16f0225..54a27b7 100644
 +        match poly {
 +            Column::Resident(poly) => poly.get_chunk_of_rotated(rotation, chunk_size, chunk_index),
 +            Column::Spilled { file, len } => {
-+                read_chunk_of_rotated(file, *len, rotation.0.into(), chunk_size, chunk_index)
++                read_chunk_of_rotated(file, 0..*len, rotation, chunk_size, chunk_index)
 +            }
 +        }
      }
  }
  
-@@ -607,10 +657,18 @@ impl BasisOps for ExtendedLagrangeCoeff {
+@@ -583,17 +680,21 @@ impl BasisOps for ExtendedLagrangeCoeff {
+ 
+     fn linear_term<F: WithSmallOrderMulGroup<3>>(
          domain: &EvaluationDomain<F>,
++        coset: Option<usize>,
+         poly_len: usize,
+         chunk_size: usize,
+         chunk_index: usize,
+         scalar: F,
+     ) -> Vec<F> {
+         // Take every power of the extended omega within the chunk, and multiply by scalar.
+-        let omega = domain.get_extended_omega();
++        let (omega, shift) = match coset {
++            None => (domain.get_extended_omega(), F::ZETA),
++            Some(coset) => (domain.get_omega(), domain.coset_shift(coset)),
++        };
+         let start = chunk_size * chunk_index;
+         (0..cmp::min(chunk_size, poly_len - start))
+             .scan(
+-                omega.pow_vartime([start as u64]) * F::ZETA * scalar,
++                omega.pow_vartime([start as u64]) * shift * scalar,
+                 |acc, _| {
+                     let ret = *acc;
+                     *acc *= omega;
+@@ -605,12 +706,23 @@ impl BasisOps for ExtendedLagrangeCoeff {
+ 
+     fn get_chunk_of_rotated<F: WithSmallOrderMulGroup<3>>(
+         domain: &EvaluationDomain<F>,
++        coset: Option<usize>,
          chunk_size: usize,
          chunk_index: usize,
 -        poly: &Polynomial<F, Self>,
@@ -1192,19 +2763,21 @@ index 16f0225..54a27b7 100644
          rotation: Rotation,
      ) -> Vec<F> {
 -        domain.get_chunk_of_rotated_extended(poly, rotation, chunk_size, chunk_index)
-+        match poly {
-+            Column::Resident(poly) => {
++        match (poly, coset) {
++            (Column::Resident(poly), None) => {
 +                domain.get_chunk_of_rotated_extended(poly, rotation, chunk_size, chunk_index)
 +            }
-+            Column::Spilled { file, len } => {
-+                let rotation = i64::from(rotation.0) * domain.extension_factor() as i64;
-+                read_chunk_of_rotated(file, *len, rotation, chunk_size, chunk_index)
++            (Column::Spilled { file, len }, Some(coset)) => {
++                let n = len / domain.quotient_cosets();
++                let range = coset * n..(coset + 1) * n;
++                read_chunk_of_rotated(file, range, rotation, chunk_size, chunk_index)
 +            }
++            _ => unreachable!("only what is on disk is evaluated one coset at a time"),
 +        }
      }
  }
  
-@@ -645,7 +703,7 @@ mod tests {
+@@ -645,7 +757,7 @@ mod tests {
  
          fn test_case<E: Copy + Send + Sync, B: BasisOps>(
              k: u32,
@@ -1213,6 +2786,246 @@ index 16f0225..54a27b7 100644
          ) {
              // Instantiate the evaluator with a trivial polynomial.
              let domain = EvaluationDomain::new(1, k);
+diff --git a/halo2_proofs/src/poly/multiopen.rs b/halo2_proofs/src/poly/multiopen.rs
+index 4cfa2a4..47a924f 100644
+--- a/halo2_proofs/src/poly/multiopen.rs
++++ b/halo2_proofs/src/poly/multiopen.rs
+@@ -15,6 +15,7 @@ mod prover;
+ mod verifier;
+ 
+ pub use prover::create_proof;
++pub(crate) use prover::open;
+ pub use verifier::verify_proof;
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -49,6 +50,14 @@ pub struct ProverQuery<'a, C: CurveAffine> {
+     pub blind: commitment::Blind<C::Scalar>,
+ }
+ 
++/// snark-stream: a [`ProverQuery`] of a polynomial that may be on disk.
++#[derive(Debug, Clone)]
++pub(crate) struct ColumnQuery<'a, C: CurveAffine> {
++    pub(crate) point: C::Scalar,
++    pub(crate) poly: &'a Column<'static, C::Scalar, Coeff>,
++    pub(crate) blind: commitment::Blind<C::Scalar>,
++}
++
+ /// A polynomial query at a point
+ #[derive(Debug, Clone)]
+ pub struct VerifierQuery<'r, 'params: 'r, C: CurveAffine> {
+@@ -86,7 +95,7 @@ impl<'r, 'params: 'r, C: CurveAffine> VerifierQuery<'r, 'params, C> {
+ 
+ #[allow(clippy::upper_case_acronyms)]
+ #[derive(Copy, Clone, Debug)]
+-enum CommitmentReference<'r, 'params: 'r, C: CurveAffine> {
++pub(crate) enum CommitmentReference<'r, 'params: 'r, C: CurveAffine> {
+     Commitment(&'r C),
+     MSM(&'r commitment::MSM<'params, C>),
+ }
+@@ -133,7 +142,7 @@ impl<F, T: PartialEq> CommitmentData<F, T> {
+     }
+ }
+ 
+-trait Query<F>: Sized {
++pub(crate) trait Query<F>: Sized {
+     type Commitment: Eq + Hash + Copy;
+     type Eval: Clone + Default;
+ 
+diff --git a/halo2_proofs/src/poly/multiopen/prover.rs b/halo2_proofs/src/poly/multiopen/prover.rs
+index b62cbee..8812b37 100644
+--- a/halo2_proofs/src/poly/multiopen/prover.rs
++++ b/halo2_proofs/src/poly/multiopen/prover.rs
+@@ -1,10 +1,10 @@
+ use super::super::{
+     commitment::{self, Blind, Params},
+-    Coeff, Polynomial,
++    Coeff, Column, Polynomial,
+ };
+ use super::{
+-    construct_intermediate_sets, ChallengeX1, ChallengeX2, ChallengeX3, ChallengeX4, ProverQuery,
+-    Query,
++    construct_intermediate_sets, ChallengeX1, ChallengeX2, ChallengeX3, ChallengeX4, ColumnQuery,
++    ProverQuery, Query,
+ };
+ 
+ use crate::arithmetic::{eval_polynomial, kate_division, CurveAffine};
+@@ -13,6 +13,7 @@ use crate::transcript::{EncodedChallenge, TranscriptWrite};
+ use ff::Field;
+ use group::Curve;
+ use rand_core::RngCore;
++use std::borrow::Cow;
+ use std::hash::Hash;
+ use std::io;
+ use std::marker::PhantomData;
+@@ -27,58 +28,75 @@ pub fn create_proof<
+     T: TranscriptWrite<C, E>,
+ >(
+     params: &Params<C>,
+-    mut rng: R,
++    rng: R,
+     transcript: &mut T,
+     queries: I,
+ ) -> io::Result<()>
+ where
+     I: IntoIterator<Item = ProverQuery<'a, C>> + Clone,
++{
++    open(params, rng, transcript, queries)
++}
++
++/// A query for a polynomial, in RAM or on disk, and its blinding factor.
++pub(crate) trait OpeningQuery<F: Clone>: Query<F, Eval = ()> {
++    fn load(opened: &Self::Commitment) -> io::Result<Cow<'_, Polynomial<F, Coeff>>>;
++    fn blind(opened: &Self::Commitment) -> Blind<F>;
++}
++
++pub(crate) fn open<
++    I,
++    Q: OpeningQuery<C::Scalar>,
++    C: CurveAffine,
++    E: EncodedChallenge<C>,
++    R: RngCore,
++    T: TranscriptWrite<C, E>,
++>(
++    params: &Params<C>,
++    mut rng: R,
++    transcript: &mut T,
++    queries: I,
++) -> io::Result<()>
++where
++    I: IntoIterator<Item = Q> + Clone,
+ {
+     let x_1: ChallengeX1<_> = transcript.squeeze_challenge_scalar();
+     let x_2: ChallengeX2<_> = transcript.squeeze_challenge_scalar();
+ 
+-    let (poly_map, point_sets) = construct_intermediate_sets(queries).ok_or_else(|| {
+-        io::Error::new(
+-            io::ErrorKind::InvalidInput,
+-            "queries iterator contains mismatching evaluations",
+-        )
+-    })?;
++    let (poly_map, point_sets) =
++        construct_intermediate_sets::<_, _, Q>(queries).ok_or_else(|| {
++            io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "queries iterator contains mismatching evaluations",
++            )
++        })?;
+ 
+     // Collapse openings at same point sets together into single openings using
+     // x_1 challenge.
+     let mut q_polys: Vec<Option<Polynomial<C::Scalar, Coeff>>> = vec![None; point_sets.len()];
+     let mut q_blinds = vec![Blind(C::Scalar::ZERO); point_sets.len()];
+ 
+-    {
+-        let mut accumulate =
+-            |set_idx: usize, new_poly: &Polynomial<C::Scalar, Coeff>, blind: Blind<C::Scalar>| {
+-                if let Some(poly) = &q_polys[set_idx] {
+-                    q_polys[set_idx] = Some(poly.clone() * *x_1 + new_poly);
+-                } else {
+-                    q_polys[set_idx] = Some(new_poly.clone());
+-                }
+-                q_blinds[set_idx] *= *x_1;
+-                q_blinds[set_idx] += blind;
+-            };
+-
+-        for commitment_data in poly_map.into_iter() {
+-            accumulate(
+-                commitment_data.set_index,        // set_idx,
+-                commitment_data.commitment.poly,  // poly,
+-                commitment_data.commitment.blind, // blind,
+-            );
+-        }
++    for commitment_data in poly_map.into_iter() {
++        let set_idx = commitment_data.set_index;
++        let new_poly = Q::load(&commitment_data.commitment)?;
++        q_polys[set_idx] = Some(match q_polys[set_idx].take() {
++            Some(poly) => poly * *x_1 + &*new_poly,
++            None => new_poly.into_owned(),
++        });
++        q_blinds[set_idx] *= *x_1;
++        q_blinds[set_idx] += Q::blind(&commitment_data.commitment);
+     }
+ 
+     let q_prime_poly = point_sets
+         .iter()
+         .zip(q_polys.iter())
+         .fold(None, |q_prime_poly, (points, poly)| {
+-            let mut poly = points
+-                .iter()
+-                .fold(poly.clone().unwrap().values, |poly, point| {
+-                    kate_division(&poly, *point)
+-                });
++            // Every set has a point.
++            let (first, rest) = points.split_first().unwrap();
++            let mut poly = rest.iter().fold(
++                kate_division(&poly.as_ref().unwrap()[..], *first),
++                |poly, point| kate_division(&poly, *point),
++            );
+             poly.resize(params.n as usize, C::Scalar::ZERO);
+             let poly = Polynomial {
+                 values: poly,
+@@ -157,3 +175,61 @@ impl<'a, C: CurveAffine> Query<C::Scalar> for ProverQuery<'a, C> {
+         }
+     }
+ }
++
++impl<'a, C: CurveAffine> OpeningQuery<C::Scalar> for ProverQuery<'a, C> {
++    fn load<'b>(
++        opened: &'b PolynomialPointer<'a, C>,
++    ) -> io::Result<Cow<'b, Polynomial<C::Scalar, Coeff>>> {
++        Ok(Cow::Borrowed(opened.poly))
++    }
++    fn blind(opened: &PolynomialPointer<'a, C>) -> Blind<C::Scalar> {
++        opened.blind
++    }
++}
++
++#[derive(Copy, Clone)]
++pub(crate) struct ColumnPointer<'a, C: CurveAffine> {
++    poly: &'a Column<'static, C::Scalar, Coeff>,
++    blind: Blind<C::Scalar>,
++}
++
++impl<'a, C: CurveAffine> PartialEq for ColumnPointer<'a, C> {
++    fn eq(&self, other: &Self) -> bool {
++        std::ptr::eq(self.poly, other.poly)
++    }
++}
++
++impl<'a, C: CurveAffine> OpeningQuery<C::Scalar> for ColumnQuery<'a, C> {
++    fn load<'b>(
++        opened: &'b ColumnPointer<'a, C>,
++    ) -> io::Result<Cow<'b, Polynomial<C::Scalar, Coeff>>> {
++        opened.poly.load()
++    }
++    fn blind(opened: &ColumnPointer<'a, C>) -> Blind<C::Scalar> {
++        opened.blind
++    }
++}
++
++impl<'a, C: CurveAffine> Eq for ColumnPointer<'a, C> {}
++
++impl<'a, C: CurveAffine> Hash for ColumnPointer<'a, C> {
++    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++        std::ptr::hash(self.poly, state)
++    }
++}
++
++impl<'a, C: CurveAffine> Query<C::Scalar> for ColumnQuery<'a, C> {
++    type Commitment = ColumnPointer<'a, C>;
++    type Eval = ();
++
++    fn get_point(&self) -> C::Scalar {
++        self.point
++    }
++    fn get_eval(&self) {}
++    fn get_commitment(&self) -> Self::Commitment {
++        ColumnPointer {
++            poly: self.poly,
++            blind: self.blind,
++        }
++    }
++}
 diff --git a/halo2_proofs/tests/plonk_api.rs b/halo2_proofs/tests/plonk_api.rs
 index fa1ffba..fdab416 100644
 --- a/halo2_proofs/tests/plonk_api.rs
