@@ -7,7 +7,7 @@ use super::{
     ProverQuery, Query,
 };
 
-use crate::arithmetic::{eval_polynomial, kate_division, CurveAffine};
+use crate::arithmetic::{eval_polynomial, kate_division_in_place, CurveAffine};
 use crate::transcript::{EncodedChallenge, TranscriptWrite};
 
 use ff::Field;
@@ -16,7 +16,7 @@ use rand_core::RngCore;
 use std::borrow::Cow;
 use std::hash::Hash;
 use std::io;
-use std::marker::PhantomData;
+use std::path::Path;
 
 /// Create a multi-opening proof
 pub fn create_proof<
@@ -35,7 +35,7 @@ pub fn create_proof<
 where
     I: IntoIterator<Item = ProverQuery<'a, C>> + Clone,
 {
-    open(params, rng, transcript, queries)
+    open(params, rng, transcript, queries, None)
 }
 
 /// A query for a polynomial, in RAM or on disk, and its blinding factor.
@@ -44,6 +44,8 @@ pub(crate) trait OpeningQuery<F: Clone>: Query<F, Eval = ()> {
     fn blind(opened: &Self::Commitment) -> Blind<F>;
 }
 
+/// Creates the proof with no more than two of the polynomials in RAM at a time, if they
+/// are on disk and there is a directory to keep their combinations in.
 pub(crate) fn open<
     I,
     Q: OpeningQuery<C::Scalar>,
@@ -56,6 +58,7 @@ pub(crate) fn open<
     mut rng: R,
     transcript: &mut T,
     queries: I,
+    scratch: Option<&Path>,
 ) -> io::Result<()>
 where
     I: IntoIterator<Item = Q> + Clone,
@@ -73,43 +76,36 @@ where
 
     // Collapse openings at same point sets together into single openings using
     // x_1 challenge.
-    let mut q_polys: Vec<Option<Polynomial<C::Scalar, Coeff>>> = vec![None; point_sets.len()];
+    let mut q_polys = Vec::with_capacity(point_sets.len());
     let mut q_blinds = vec![Blind(C::Scalar::ZERO); point_sets.len()];
 
-    for commitment_data in poly_map.into_iter() {
-        let set_idx = commitment_data.set_index;
-        let new_poly = Q::load(&commitment_data.commitment)?;
-        q_polys[set_idx] = Some(match q_polys[set_idx].take() {
-            Some(poly) => poly * *x_1 + &*new_poly,
-            None => new_poly.into_owned(),
-        });
-        q_blinds[set_idx] *= *x_1;
-        q_blinds[set_idx] += Q::blind(&commitment_data.commitment);
+    for (set_idx, q_blind) in q_blinds.iter_mut().enumerate() {
+        let mut q_poly: Option<Polynomial<C::Scalar, Coeff>> = None;
+        for commitment_data in poly_map.iter().filter(|data| data.set_index == set_idx) {
+            let new_poly = Q::load(&commitment_data.commitment)?;
+            q_poly = Some(match q_poly {
+                Some(poly) => poly * *x_1 + &*new_poly,
+                None => new_poly.into_owned(),
+            });
+            *q_blind *= *x_1;
+            *q_blind += Q::blind(&commitment_data.commitment);
+        }
+        // Every set is that of some polynomial.
+        q_polys.push(Column::store(q_poly.unwrap(), scratch)?);
     }
 
-    let q_prime_poly = point_sets
-        .iter()
-        .zip(q_polys.iter())
-        .fold(None, |q_prime_poly, (points, poly)| {
-            // Every set has a point.
-            let (first, rest) = points.split_first().unwrap();
-            let mut poly = rest.iter().fold(
-                kate_division(&poly.as_ref().unwrap()[..], *first),
-                |poly, point| kate_division(&poly, *point),
-            );
-            poly.resize(params.n as usize, C::Scalar::ZERO);
-            let poly = Polynomial {
-                values: poly,
-                _marker: PhantomData,
-            };
-
-            if q_prime_poly.is_none() {
-                Some(poly)
-            } else {
-                q_prime_poly.map(|q_prime_poly| q_prime_poly * *x_2 + &poly)
-            }
-        })
-        .unwrap();
+    let mut q_prime_poly: Option<Polynomial<C::Scalar, Coeff>> = None;
+    for (points, poly) in point_sets.iter().zip(&q_polys) {
+        let mut poly = poly.load()?.into_owned();
+        for point in points {
+            kate_division_in_place(&mut poly, *point);
+        }
+        q_prime_poly = Some(match q_prime_poly {
+            Some(q_prime_poly) => q_prime_poly * *x_2 + &poly,
+            None => poly,
+        });
+    }
+    let q_prime_poly = q_prime_poly.unwrap();
 
     let q_prime_blind = Blind(C::Scalar::random(&mut rng));
     let q_prime_commitment = params.commit(&q_prime_poly, q_prime_blind).to_affine();
@@ -121,22 +117,20 @@ where
     // Prover sends u_i for all i, which correspond to the evaluation
     // of each Q polynomial commitment at x_3.
     for q_i_poly in &q_polys {
-        transcript.write_scalar(eval_polynomial(q_i_poly.as_ref().unwrap(), *x_3))?;
+        transcript.write_scalar(eval_polynomial(&q_i_poly.load()?, *x_3))?;
     }
 
     let x_4: ChallengeX4<_> = transcript.squeeze_challenge_scalar();
 
-    let (p_poly, p_poly_blind) = q_polys.into_iter().zip(q_blinds).fold(
-        (q_prime_poly, q_prime_blind),
-        |(q_prime_poly, q_prime_blind), (poly, blind)| {
-            (
-                q_prime_poly * *x_4 + &poly.unwrap(),
-                Blind((q_prime_blind.0 * &(*x_4)) + &blind.0),
-            )
-        },
-    );
+    let mut p_poly = q_prime_poly;
+    let mut p_poly_blind = q_prime_blind;
+    for (poly, blind) in q_polys.into_iter().zip(q_blinds) {
+        p_poly = p_poly * *x_4 + &*poly.load()?;
+        p_poly_blind = Blind((p_poly_blind.0 * &(*x_4)) + &blind.0);
+    }
 
-    commitment::create_proof(params, rng, transcript, &p_poly, p_poly_blind, *x_3)
+    let p_poly = Cow::Owned(p_poly);
+    commitment::open(params, rng, transcript, p_poly, p_poly_blind, *x_3)
 }
 
 #[doc(hidden)]

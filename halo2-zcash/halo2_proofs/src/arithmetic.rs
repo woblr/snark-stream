@@ -377,6 +377,16 @@ where
     q
 }
 
+/// [`kate_division`] with the quotient in the place of `a`, and zero as its last value.
+pub(crate) fn kate_division_in_place<F: Field>(a: &mut [F], b: F) {
+    let mut quotient = F::ZERO;
+    for value in a.iter_mut().rev() {
+        let next = quotient * &b + &*value;
+        *value = quotient;
+        quotient = next;
+    }
+}
+
 /// This simple utility function will parallelize an operation that is to be
 /// performed over a mutable slice.
 pub fn parallelize<T: Send, F: Fn(&mut [T], usize) + Send + Sync + Clone>(v: &mut [T], f: F) {
@@ -521,5 +531,17 @@ fn test_lagrange_interpolate() {
         for (point, eval) in points.iter().zip(evals) {
             assert_eq!(eval_polynomial(&poly, *point), *eval);
         }
+    }
+}
+
+#[test]
+fn test_kate_division_in_place() {
+    for len in 1..20 {
+        let mut a: Vec<_> = (0..len).map(|_| Fp::random(OsRng)).collect();
+        let b = Fp::random(OsRng);
+        let mut expected = kate_division(&a, b);
+        expected.push(Fp::ZERO);
+        kate_division_in_place(&mut a, b);
+        assert_eq!(a, expected);
     }
 }

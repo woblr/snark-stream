@@ -29,9 +29,22 @@ pub fn create_proof<
     T: TranscriptWrite<C, E>,
 >(
     params: &Params<C>,
-    mut rng: R,
+    rng: R,
     transcript: &mut T,
     p_poly: &Polynomial<C::Scalar, Coeff>,
+    p_blind: Blind<C::Scalar>,
+    x_3: C::Scalar,
+) -> io::Result<()> {
+    let p_poly = Cow::Borrowed(p_poly);
+    open(params, rng, transcript, p_poly, p_blind, x_3)
+}
+
+/// [`create_proof`], which frees the polynomial once it is not needed any more.
+pub(crate) fn open<C: CurveAffine, E: EncodedChallenge<C>, R: RngCore, T: TranscriptWrite<C, E>>(
+    params: &Params<C>,
+    mut rng: R,
+    transcript: &mut T,
+    p_poly: Cow<'_, Polynomial<C::Scalar, Coeff>>,
     p_blind: Blind<C::Scalar>,
     x_3: C::Scalar,
 ) -> io::Result<()> {
@@ -66,7 +79,8 @@ pub fn create_proof<
 
     // We'll be opening `P' = P - [v] G_0 + [ξ] S` to ensure it has a root at
     // zero.
-    let mut p_prime_poly = s_poly * xi + p_poly;
+    let mut p_prime_poly = s_poly * xi + &*p_poly;
+    drop(p_poly);
     let v = eval_polynomial(&p_prime_poly, x_3);
     p_prime_poly[0] -= &v;
     let p_prime_blind = s_poly_blind * Blind(xi) + p_blind;
@@ -129,7 +143,9 @@ pub fn create_proof<
             b[i] = b[i] + &(b[i + half] * &u_j);
         }
         p_prime.truncate(half);
+        p_prime.shrink_to_fit();
         b.truncate(half);
+        b.shrink_to_fit();
 
         // Collapse `G'`
         g_prime = Cow::Owned(match g_prime {
