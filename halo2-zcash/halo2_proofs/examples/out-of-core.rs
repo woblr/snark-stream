@@ -2,7 +2,10 @@
 //! for comparing their peak RSS. The proofs are the same.
 //!
 //!   out-of-core params <k> <params file>
-//!   out-of-core ram|disk <k> <params file> [scratch dir]
+//!   out-of-core ram|disk <k> <params file> [scratch dir] [chain|lookup]
+//!
+//! `chain` is an add/multiply chain with copy constraints; `lookup` also looks up a value
+//! in every row, in a table that fills half the rows.
 //!
 //! The parameters are made once and read back, as that takes far longer than a proof.
 
@@ -50,6 +53,10 @@ struct Chain {
     a: Value<Fp>,
     k: u32,
 }
+
+/// [`Chain`] and a range check of one more column in every row.
+#[derive(Clone)]
+struct ChainWithLookup(Chain);
 
 #[derive(Clone)]
 struct Config {
@@ -128,11 +135,68 @@ impl Circuit<Fp> for Chain {
     }
 }
 
+impl Circuit<Fp> for ChainWithLookup {
+    type Config = (Config, Column<Advice>, TableColumn);
+    type FloorPlanner = SimpleFloorPlanner;
+
+    fn without_witnesses(&self) -> Self {
+        ChainWithLookup(self.0.without_witnesses())
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+        let chain = Chain::configure(meta);
+        let value = meta.advice_column();
+        let table = meta.lookup_table_column();
+        meta.lookup(|meta| vec![(meta.query_advice(value, Rotation::cur()), table)]);
+        (chain, value, table)
+    }
+
+    fn synthesize(
+        &self,
+        (chain, value, table): Self::Config,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        let range = 1u64 << (self.0.k - 1);
+        layouter.assign_table(
+            || "range",
+            |mut cells| {
+                for row in 0..range {
+                    let entry = || Value::known(Fp::from(row));
+                    cells.assign_cell(|| "", table, row as usize, entry)?;
+                }
+                Ok(())
+            },
+        )?;
+        layouter.assign_region(
+            || "range checks",
+            |mut region| {
+                for row in 0..2 * range - 8 {
+                    // Out of order, and with some values more often than others.
+                    let checked = Fp::from(row * row % range);
+                    region.assign_advice(
+                        || "",
+                        value,
+                        row as usize,
+                        || self.0.a.map(|_| checked),
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+        self.0.synthesize(chain, layouter)
+    }
+}
+
 /// `VmHWM`, where there is a `/proc`.
 fn peak_rss_mb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|line| line.starts_with("VmHWM"))?;
     Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+}
+
+/// Start `VmHWM` over from what is resident now, where Linux allows it.
+fn reset_peak_rss() {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
 }
 
 fn main() {
@@ -145,7 +209,7 @@ fn main() {
             (mode, k, params)
         }
         _ => {
-            eprintln!("usage: out-of-core params|ram|disk <k >= 5> <params file> [scratch dir]");
+            eprintln!("usage: out-of-core params|ram|disk <k >= 5> <params file> [scratch dir] [chain|lookup]");
             std::process::exit(2);
         }
     };
@@ -158,7 +222,24 @@ fn main() {
         return;
     }
     let dir = args.get(4).map_or("/var/tmp", String::as_str);
+    let chain = Chain {
+        a: Value::known(Fp::from(7)),
+        k,
+    };
+    match args.get(5).map_or("chain", String::as_str) {
+        "lookup" => run(ChainWithLookup(chain), "lookup", mode, k, params, dir),
+        _ => run(chain, "chain", mode, k, params, dir),
+    }
+}
 
+fn run<ConcreteCircuit: Circuit<Fp>>(
+    circuit: ConcreteCircuit,
+    name: &str,
+    mode: &str,
+    k: u32,
+    params: &str,
+    dir: &str,
+) {
     let mut file = BufReader::new(File::open(params).expect("open the params file"));
     let params: Params<EqAffine> = if mode == "disk" {
         Params::read_to_disk(&mut file, Path::new(dir))
@@ -167,10 +248,6 @@ fn main() {
     }
     .expect("read the params file");
     drop(file);
-    let circuit = Chain {
-        a: Value::known(Fp::from(7)),
-        k,
-    };
     let empty = circuit.without_witnesses();
     let start = Instant::now();
     let vk = keygen_vk(&params, &empty).expect("keygen_vk");
@@ -181,6 +258,8 @@ fn main() {
     }
     .expect("keygen_pk");
     let keygen = start.elapsed().as_secs_f64();
+    let keygen_peak = peak_rss_mb();
+    reset_peak_rss();
 
     let start = Instant::now();
     let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
@@ -195,19 +274,23 @@ fn main() {
     .expect("create_proof");
     let proof = transcript.finalize();
     let proving = start.elapsed().as_secs_f64();
-    let peak = peak_rss_mb().map_or("?".into(), |mb| mb.to_string());
+    let proving_peak = peak_rss_mb();
+    let show = |peak: Option<u64>| peak.map_or("?".into(), |mb| mb.to_string());
 
     let strategy = SingleVerifier::new(&params);
     let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&proof[..]);
     let ok = verify_proof(&params, pk.get_vk(), strategy, &[&[]], &mut transcript).is_ok();
     let hash = blake2b_simd::blake2b(&proof).to_hex();
     println!(
-        "{:<4} k=2^{}  keygen={:.2}s  prove={:.2}s  peakRSS={} MB  verify={}  proof={}",
+        "{:<4} {:<6} k=2^{}  keygen={:.2}s {} MB  prove={:.2}s {} MB  peakRSS={} MB  verify={}  proof={}",
         mode,
+        name,
         k,
         keygen,
+        show(keygen_peak),
         proving,
-        peak,
+        show(proving_peak),
+        show(keygen_peak.max(proving_peak)),
         if ok { "OK" } else { "FAIL" },
         &hash[..32]
     );
