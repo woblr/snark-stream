@@ -5,11 +5,14 @@ use group::{
 use rand_core::RngCore;
 use std::iter::{self, ExactSizeIterator};
 
-use super::super::{circuit::Any, ChallengeBeta, ChallengeGamma, ChallengeX};
+use super::super::{
+    circuit::{Any, Column},
+    ChallengeBeta, ChallengeGamma, ChallengeX,
+};
 use super::{Argument, ProvingKey};
 use crate::{
-    arithmetic::{eval_polynomial, parallelize, CurveAffine},
-    plonk::{self, Error},
+    arithmetic::{eval_polynomial, parallelize, running_product, CurveAffine},
+    plonk::{self, Error, PRODUCT_ROWS},
     poly::{
         self,
         commitment::{Blind, Params},
@@ -75,7 +78,7 @@ impl Argument {
         let blinding_factors = pk.vk.cs.blinding_factors();
 
         // Each column gets its own delta power.
-        let mut deltaomega = C::Scalar::ONE;
+        let mut first_delta = C::Scalar::ONE;
 
         // Track the "last" value from the previous column set
         let mut last_z = C::Scalar::ONE;
@@ -95,75 +98,76 @@ impl Argument {
             // where p_j(X) is the jth column in this permutation,
             // and i is the ith row of the column.
 
-            let mut modified_values = vec![C::Scalar::ONE; params.n as usize];
+            // This needs no more than a few rows of each column at a time.
 
-            // Iterate over each column of the permutation
-            for (&column, permuted_column_values) in columns.iter().zip(permutations.iter()) {
-                let values = match column.column_type() {
-                    Any::Advice => advice,
-                    Any::Fixed => fixed,
-                    Any::Instance => instance,
-                };
-                let values = values[column.index()].load()?;
-                let permuted_column_values = permuted_column_values.load()?;
-                parallelize(&mut modified_values, |modified_values, start| {
-                    for ((modified_values, value), permuted_value) in modified_values
-                        .iter_mut()
-                        .zip(values[start..].iter())
-                        .zip(permuted_column_values[start..].iter())
-                    {
-                        *modified_values *= &(*beta * permuted_value + &*gamma + value);
-                    }
+            let n = params.n as usize;
+            let omega = domain.get_omega();
+            let column_values = |column: &Column<Any>| match column.column_type() {
+                Any::Advice => &advice[column.index()],
+                Any::Fixed => &fixed[column.index()],
+                Any::Instance => &instance[column.index()],
+            };
+
+            let mut z = domain.empty_lagrange();
+            for start in (0..n).step_by(PRODUCT_ROWS) {
+                let count = PRODUCT_ROWS.min(n - start);
+                let modified_values = &mut z[start..][..count];
+                for value in modified_values.iter_mut() {
+                    *value = C::Scalar::ONE;
+                }
+
+                // Iterate over each column of the permutation
+                for (column, permuted_column_values) in columns.iter().zip(permutations.iter()) {
+                    let values = column_values(column).window(start, count)?;
+                    let permuted_column_values = permuted_column_values.window(start, count)?;
+                    parallelize(modified_values, |modified_values, start| {
+                        for ((modified_values, value), permuted_value) in modified_values
+                            .iter_mut()
+                            .zip(values[start..].iter())
+                            .zip(permuted_column_values[start..].iter())
+                        {
+                            *modified_values *= &(*beta * permuted_value + &*gamma + value);
+                        }
+                    });
+                }
+
+                // Invert to obtain the denominator for the permutation product polynomial
+                parallelize(modified_values, |modified_values, _| {
+                    modified_values.iter_mut().batch_invert();
                 });
+
+                // Iterate over each column again, this time finishing the computation
+                // of the entire fraction by computing the numerators
+                let mut delta = first_delta;
+                for column in columns {
+                    let values = column_values(column).window(start, count)?;
+                    parallelize(modified_values, |modified_values, offset| {
+                        let mut deltaomega = delta * &omega.pow_vartime([(start + offset) as u64]);
+                        for (modified_values, value) in
+                            modified_values.iter_mut().zip(values[offset..].iter())
+                        {
+                            // Multiply by p_j(\omega^i) + \delta^j \omega^i \beta
+                            *modified_values *= &(deltaomega * &*beta + &*gamma + value);
+                            deltaomega *= &omega;
+                        }
+                    });
+                    delta *= &C::Scalar::DELTA;
+                }
             }
+            first_delta *= &C::Scalar::DELTA.pow_vartime([columns.len() as u64]);
 
-            // Invert to obtain the denominator for the permutation product polynomial
-            modified_values.batch_invert();
-
-            // Iterate over each column again, this time finishing the computation
-            // of the entire fraction by computing the numerators
-            for &column in columns.iter() {
-                let omega = domain.get_omega();
-                let values = match column.column_type() {
-                    Any::Advice => advice,
-                    Any::Fixed => fixed,
-                    Any::Instance => instance,
-                };
-                let values = values[column.index()].load()?;
-                parallelize(&mut modified_values, |modified_values, start| {
-                    let mut deltaomega = deltaomega * &omega.pow_vartime([start as u64]);
-                    for (modified_values, value) in
-                        modified_values.iter_mut().zip(values[start..].iter())
-                    {
-                        // Multiply by p_j(\omega^i) + \delta^j \omega^i \beta
-                        *modified_values *= &(deltaomega * &*beta + &*gamma + value);
-                        deltaomega *= &omega;
-                    }
-                });
-                deltaomega *= &C::Scalar::DELTA;
-            }
-
-            // The modified_values vector is a vector of products of fractions
+            // z is now a vector of products of fractions
             // of the form
             //
             // (p_j(\omega^i) + \delta^j \omega^i \beta + \gamma) /
             // (p_j(\omega^i) + \beta s_j(\omega^i) + \gamma)
             //
-            // where i is the index into modified_values, for the jth column in
+            // where i is the index into z, for the jth column in
             // the permutation
 
             // Compute the evaluations of the permutation product polynomial
             // over our domain, starting with z[0] = 1
-            let mut z = Vec::with_capacity(params.n as usize);
-            z.push(last_z);
-            for row in 1..(params.n as usize) {
-                let mut tmp = z[row - 1];
-
-                tmp *= &modified_values[row - 1];
-                z.push(tmp);
-            }
-            drop(modified_values);
-            let mut z = domain.lagrange_from_vec(z);
+            running_product(&mut z, last_z);
             // Set blinding factors
             for z in &mut z[params.n as usize - blinding_factors..] {
                 *z = C::Scalar::random(&mut rng);

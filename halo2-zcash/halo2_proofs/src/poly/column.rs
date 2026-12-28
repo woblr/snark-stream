@@ -86,12 +86,21 @@ impl<F: PrimeField, B: Basis> Column<'static, F, B> {
     /// Keep `poly` in a scratch file in `dir`, or in RAM if there is no `dir`.
     pub(crate) fn store(poly: Polynomial<F, B>, dir: Option<&Path>) -> io::Result<Self> {
         match dir {
+            Some(_) => Self::store_copy(&poly, dir),
+            None => Ok(poly.into()),
+        }
+    }
+
+    /// [`Column::store`] for a polynomial that is still needed, which is only copied in
+    /// RAM if the column is to stay there.
+    pub(crate) fn store_copy(poly: &Polynomial<F, B>, dir: Option<&Path>) -> io::Result<Self> {
+        match dir {
             Some(dir) => {
                 let mut writer = ColumnWriter::new(dir)?;
-                writer.append(&poly)?;
+                writer.append(poly)?;
                 Ok(writer.finish())
             }
-            None => Ok(poly.into()),
+            None => Ok(poly.clone().into()),
         }
     }
 }

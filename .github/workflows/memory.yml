@@ -22,6 +22,11 @@ on:
       zcash_budget:
         description: Memory limit for the zcash/halo2 proof with its polynomials on disk
         default: 96M
+      zcash_circuit:
+        description: The zcash/halo2 circuit, a chain of gates alone or with a lookup
+        type: choice
+        options: [chain, lookup]
+        default: chain
       record:
         description: Record the README's GIFs instead
         type: boolean
@@ -77,6 +82,7 @@ jobs:
     env:
       ZCASH_K: ${{ inputs.zcash_k }}
       ZCASH_BUDGET: ${{ inputs.zcash_budget }}
+      ZCASH_CIRCUIT: ${{ inputs.zcash_circuit }}
     defaults:
       run:
         working-directory: halo2-zcash
@@ -89,9 +95,9 @@ jobs:
           bin=target/release/examples/out-of-core
           dir=$(mktemp -d -p /var/tmp)
           $bin params "$ZCASH_K" params
-          for mode in ram disk; do $bin $mode "$ZCASH_K" params "$dir"; done | tee out.txt
+          for mode in ram disk; do $bin $mode "$ZCASH_K" params "$dir" "$ZCASH_CIRCUIT"; done | tee out.txt
           sudo systemd-run --scope -q -p MemoryMax="$ZCASH_BUDGET" -p MemorySwapMax=0 -- \
-            $bin disk "$ZCASH_K" params "$dir" | tee -a out.txt
+            $bin disk "$ZCASH_K" params "$dir" "$ZCASH_CIRCUIT" | tee -a out.txt
           test "$(grep -c 'verify=OK' out.txt)" -eq 3
           test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
 

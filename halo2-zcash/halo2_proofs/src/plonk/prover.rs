@@ -684,7 +684,8 @@ pub fn create_proof<
         // We query the h(X) polynomial at x
         .chain(vanishing.open(x));
 
-    multiopen::open(params, rng, transcript, instances).map_err(|_| Error::Opening)
+    multiopen::open(params, rng, transcript, instances, pk.scratch.as_deref())
+        .map_err(|_| Error::Opening)
 }
 
 /// Evaluates each of `queries` at the rotation of `x` that it asks for, reading each

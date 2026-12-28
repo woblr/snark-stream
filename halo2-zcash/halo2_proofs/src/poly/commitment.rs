@@ -18,6 +18,7 @@ mod verifier;
 
 pub use msm::MSM;
 pub use prover::create_proof;
+pub(crate) use prover::open;
 pub use verifier::{verify_proof, Accumulator, Guard};
 
 use generators::Generators;

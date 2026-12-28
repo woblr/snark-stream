@@ -4,7 +4,9 @@ use super::super::{
 };
 use super::Argument;
 use crate::{
-    arithmetic::{eval_polynomial, parallelize, CurveAffine},
+    arithmetic::{eval_polynomial, parallelize, running_product, CurveAffine},
+    multicore,
+    plonk::PRODUCT_ROWS,
     poly::{
         self,
         commitment::{Blind, Params},
@@ -20,7 +22,6 @@ use group::{
 };
 use rand_core::RngCore;
 use std::{
-    collections::BTreeMap,
     iter,
     ops::{Mul, MulAssign},
 };
@@ -43,7 +44,14 @@ pub(in crate::plonk) struct Permuted<C: CurveAffine, Ev> {
 
 #[derive(Debug)]
 pub(in crate::plonk) struct Committed<C: CurveAffine, Ev> {
-    permuted: Permuted<C, Ev>,
+    compressed_input_coset: poly::Ast<Ev, C::Scalar, ExtendedLagrangeCoeff>,
+    permuted_input_poly: poly::Column<'static, C::Scalar, Coeff>,
+    permuted_input_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
+    permuted_input_blind: Blind<C::Scalar>,
+    compressed_table_coset: poly::Ast<Ev, C::Scalar, ExtendedLagrangeCoeff>,
+    permuted_table_poly: poly::Column<'static, C::Scalar, Coeff>,
+    permuted_table_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
+    permuted_table_blind: Blind<C::Scalar>,
     product_poly: poly::Column<'static, C::Scalar, Coeff>,
     product_coset: poly::AstLeaf<Ev, ExtendedLagrangeCoeff>,
     product_blind: Blind<C::Scalar>,
@@ -62,12 +70,12 @@ pub(in crate::plonk) struct Evaluated<C: CurveAffine> {
     constructed: Constructed<C>,
 }
 
-impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
+impl<F: WithSmallOrderMulGroup<3> + Ord> Argument<F> {
     /// Given a Lookup with input expressions [A_0, A_1, ..., A_{m-1}] and table expressions
     /// [S_0, S_1, ..., S_{m-1}], this method
     /// - constructs A_compressed = \theta^{m-1} A_0 + theta^{m-2} A_1 + ... + \theta A_{m-2} + A_{m-1}
     ///   and S_compressed = \theta^{m-1} S_0 + theta^{m-2} S_1 + ... + \theta S_{m-2} + S_{m-1},
-    /// - permutes A_compressed and S_compressed using permute_expression_pair() helper,
+    /// - permutes A_compressed and S_compressed using the permute_table() helper,
     ///   obtaining A' and S', and
     /// - constructs Permuted<C> struct using permuted_input_value = A', and
     ///   permuted_table_expression = S'.
@@ -182,60 +190,64 @@ impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
             )
         };
 
-        // Get values of input expressions involved in the lookup and compress them
-        let (compressed_input_coset, compressed_input_expression) =
-            compress_expressions(&self.input_expressions);
+        // The last rows of the permuted expressions are random.
+        let usable_rows = params.n as usize - (pk.vk.cs.blinding_factors() + 1);
+        let blind_last_rows = |values: &mut Polynomial<_, _>, rng: &mut R| {
+            for value in &mut values[usable_rows..] {
+                *value = C::Scalar::random(&mut *rng);
+            }
+        };
 
-        // Get values of table expressions involved in the lookup and compress them
-        let (compressed_table_coset, compressed_table_expression) =
-            compress_expressions(&self.table_expressions);
+        // Get values of input expressions involved in the lookup, compress and sort them
+        let (compressed_input_coset, mut values) = compress_expressions(&self.input_expressions);
+        let compressed_input_expression = pk.store_copy(&values)?;
+        multicore::sort_unstable(&mut values[0..][..usable_rows]);
+        blind_last_rows(&mut values, &mut rng);
+        let permuted_input_expression = pk.store_copy(&values)?;
 
-        // Permute compressed (InputExpression, TableExpression) pair
-        let (permuted_input_expression, permuted_table_expression) = permute_expression_pair::<C, _>(
-            pk,
-            params,
-            domain,
-            &mut rng,
-            &compressed_input_expression,
-            &compressed_table_expression,
+        // Do the same with the table expressions, and permute them to match. From here on
+        // there are never more than two columns in RAM, unless that is where they stay.
+        let (compressed_table_coset, mut table) = compress_expressions(&self.table_expressions);
+        let compressed_table_expression = pk.store_copy(&table)?;
+        multicore::sort_unstable(&mut table[0..][..usable_rows]);
+        permute_table(
+            &mut values[0..][..usable_rows],
+            &mut table[0..][..usable_rows],
         )?;
+        drop(table);
+        blind_last_rows(&mut values, &mut rng);
+        let permuted_table_expression = pk.store(values)?;
 
         // Closure to construct commitment to vector of values
-        let mut commit_values = |values: &Polynomial<C::Scalar, LagrangeCoeff>| {
-            let poly = pk.vk.domain.lagrange_to_coeff(values.clone());
+        let mut commit_values = |values: &poly::Column<'static, C::Scalar, LagrangeCoeff>| {
+            let values = values.load()?.into_owned();
             let blind = Blind(C::Scalar::random(&mut rng));
-            let commitment = params.commit_lagrange(values, blind).to_affine();
-            (poly, blind, commitment)
+            let commitment = params.commit_lagrange(&values, blind).to_affine();
+            let poly = domain.lagrange_to_coeff(values);
+            let coset = coset_evaluator.register_poly(pk.extend(&poly)?);
+            transcript.write_point(commitment)?;
+            Ok::<_, Error>((pk.store(poly)?, coset, blind))
         };
 
         // Commit to permuted input expression
-        let (permuted_input_poly, permuted_input_blind, permuted_input_commitment) =
-            commit_values(&permuted_input_expression);
+        let (permuted_input_poly, permuted_input_coset, permuted_input_blind) =
+            commit_values(&permuted_input_expression)?;
 
         // Commit to permuted table expression
-        let (permuted_table_poly, permuted_table_blind, permuted_table_commitment) =
-            commit_values(&permuted_table_expression);
-
-        // Hash permuted input commitment
-        transcript.write_point(permuted_input_commitment)?;
-
-        // Hash permuted table commitment
-        transcript.write_point(permuted_table_commitment)?;
-
-        let permuted_input_coset = coset_evaluator.register_poly(pk.extend(&permuted_input_poly)?);
-        let permuted_table_coset = coset_evaluator.register_poly(pk.extend(&permuted_table_poly)?);
+        let (permuted_table_poly, permuted_table_coset, permuted_table_blind) =
+            commit_values(&permuted_table_expression)?;
 
         Ok(Permuted {
-            compressed_input_expression: pk.store(compressed_input_expression)?,
+            compressed_input_expression,
             compressed_input_coset,
-            permuted_input_expression: pk.store(permuted_input_expression)?,
-            permuted_input_poly: pk.store(permuted_input_poly)?,
+            permuted_input_expression,
+            permuted_input_poly,
             permuted_input_coset,
             permuted_input_blind,
-            compressed_table_expression: pk.store(compressed_table_expression)?,
+            compressed_table_expression,
             compressed_table_coset,
-            permuted_table_expression: pk.store(permuted_table_expression)?,
-            permuted_table_poly: pk.store(permuted_table_poly)?,
+            permuted_table_expression,
+            permuted_table_poly,
             permuted_table_coset,
             permuted_table_blind,
         })
@@ -275,45 +287,28 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
         // s_j(X) is the jth table expression in this lookup,
         // s'(X) is the compression of the permuted table expressions,
         // and i is the ith row of the expression.
-        let permuted_input_expression = self.permuted_input_expression.load()?;
-        let permuted_table_expression = self.permuted_table_expression.load()?;
-        let mut lookup_product = vec![C::Scalar::ZERO; params.n as usize];
-        // Denominator uses the permuted input expression and permuted table expression
-        parallelize(&mut lookup_product, |lookup_product, start| {
-            for ((lookup_product, permuted_input_value), permuted_table_value) in lookup_product
-                .iter_mut()
-                .zip(permuted_input_expression[start..].iter())
-                .zip(permuted_table_expression[start..].iter())
-            {
-                *lookup_product = (*beta + permuted_input_value) * &(*gamma + permuted_table_value);
-            }
-        });
-
-        #[cfg(not(feature = "sanity-checks"))]
-        drop((permuted_input_expression, permuted_table_expression));
-
-        // Batch invert to obtain the denominators for the lookup product
-        // polynomials
-        lookup_product.iter_mut().batch_invert();
-
-        // Finish the computation of the entire fraction by computing the numerators
-        // (\theta^{m-1} a_0(\omega^i) + \theta^{m-2} a_1(\omega^i) + ... + \theta a_{m-2}(\omega^i) + a_{m-1}(\omega^i) + \beta)
-        // * (\theta^{m-1} s_0(\omega^i) + \theta^{m-2} s_1(\omega^i) + ... + \theta s_{m-2}(\omega^i) + s_{m-1}(\omega^i) + \gamma)
-        let compressed_input_expression = self.compressed_input_expression.load()?;
-        let compressed_table_expression = self.compressed_table_expression.load()?;
-        parallelize(&mut lookup_product, |product, start| {
-            for ((product, &input_term), &table_term) in product
-                .iter_mut()
-                .zip(compressed_input_expression[start..].iter())
-                .zip(compressed_table_expression[start..].iter())
-            {
-                *product *= &(input_term + &*beta);
-                *product *= &(table_term + &*gamma);
-            }
-        });
-
-        #[cfg(not(feature = "sanity-checks"))]
-        drop((compressed_input_expression, compressed_table_expression));
+        //
+        // This needs no more than a few rows of each at a time.
+        let n = params.n as usize;
+        let mut z = pk.vk.domain.empty_lagrange();
+        for start in (0..n).step_by(PRODUCT_ROWS) {
+            let count = PRODUCT_ROWS.min(n - start);
+            let permuted_input = self.permuted_input_expression.window(start, count)?;
+            let permuted_table = self.permuted_table_expression.window(start, count)?;
+            let compressed_input = self.compressed_input_expression.window(start, count)?;
+            let compressed_table = self.compressed_table_expression.window(start, count)?;
+            parallelize(&mut z[start..][..count], |fractions, start| {
+                for (i, fraction) in fractions.iter_mut().enumerate() {
+                    *fraction = (*beta + &permuted_input[start + i])
+                        * &(*gamma + &permuted_table[start + i]);
+                }
+                fractions.iter_mut().batch_invert();
+                for (i, fraction) in fractions.iter_mut().enumerate() {
+                    *fraction *= &(compressed_input[start + i] + &*beta);
+                    *fraction *= &(compressed_table[start + i] + &*gamma);
+                }
+            });
+        }
 
         // The product vector is a vector of products of fractions of the form
         //
@@ -330,20 +325,12 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
 
         // Compute the evaluations of the lookup product polynomial
         // over our domain, starting with z[0] = 1
-        let z = iter::once(C::Scalar::ONE)
-            .chain(lookup_product)
-            .scan(C::Scalar::ONE, |state, cur| {
-                *state *= &cur;
-                Some(*state)
-            })
-            // Take all rows including the "last" row which should
-            // be a boolean (and ideally 1, else soundness is broken)
-            .take(params.n as usize - blinding_factors)
-            // Chain random blinding factors.
-            .chain((0..blinding_factors).map(|_| C::Scalar::random(&mut rng)))
-            .collect::<Vec<_>>();
-        assert_eq!(z.len(), params.n as usize);
-        let z = pk.vk.domain.lagrange_from_vec(z);
+        running_product(&mut z, C::Scalar::ONE);
+        // All rows including the "last" row, which should be a boolean (and ideally 1,
+        // else soundness is broken), are followed by random blinding factors.
+        for value in &mut z[n - blinding_factors..] {
+            *value = C::Scalar::random(&mut rng);
+        }
 
         #[cfg(feature = "sanity-checks")]
         // This test works only with intermediate representations in this method.
@@ -351,6 +338,10 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
         {
             // While in Lagrange basis, check that product is correctly constructed
             let u = (params.n as usize) - (blinding_factors + 1);
+            let permuted_input_expression = self.permuted_input_expression.load()?;
+            let permuted_table_expression = self.permuted_table_expression.load()?;
+            let compressed_input_expression = self.compressed_input_expression.load()?;
+            let compressed_table_expression = self.compressed_table_expression.load()?;
 
             // l_0(X) * (1 - z(X)) = 0
             assert_eq!(z[0], C::Scalar::ONE);
@@ -394,7 +385,14 @@ impl<C: CurveAffine, Ev: Copy + Send + Sync> Permuted<C, Ev> {
         transcript.write_point(product_commitment)?;
 
         Ok(Committed::<C, _> {
-            permuted: self,
+            compressed_input_coset: self.compressed_input_coset,
+            permuted_input_poly: self.permuted_input_poly,
+            permuted_input_coset: self.permuted_input_coset,
+            permuted_input_blind: self.permuted_input_blind,
+            compressed_table_coset: self.compressed_table_coset,
+            permuted_table_poly: self.permuted_table_poly,
+            permuted_table_coset: self.permuted_table_coset,
+            permuted_table_blind: self.permuted_table_blind,
             product_poly,
             product_coset,
             product_blind,
@@ -419,8 +417,6 @@ impl<'a, C: CurveAffine, Ev: Copy + Send + Sync + 'a> Committed<C, Ev> {
         Constructed<C>,
         impl Iterator<Item = poly::Ast<Ev, C::Scalar, ExtendedLagrangeCoeff>> + 'a,
     ) {
-        let permuted = self.permuted;
-
         let active_rows = poly::Ast::one() - (poly::Ast::from(l_last) + l_blind);
         let beta = poly::Ast::ConstantTerm(*beta);
         let gamma = poly::Ast::ConstantTerm(*gamma);
@@ -441,14 +437,14 @@ impl<'a, C: CurveAffine, Ev: Copy + Send + Sync + 'a> Committed<C, Ev> {
                 // z(\omega X) (a'(X) + \beta) (s'(X) + \gamma)
                 let left: poly::Ast<_, _, _> = poly::Ast::<_, C::Scalar, _>::from(
                     self.product_coset.with_rotation(Rotation::next()),
-                ) * (poly::Ast::from(permuted.permuted_input_coset)
+                ) * (poly::Ast::from(self.permuted_input_coset)
                     + beta.clone())
-                    * (poly::Ast::from(permuted.permuted_table_coset) + gamma.clone());
+                    * (poly::Ast::from(self.permuted_table_coset) + gamma.clone());
 
                 //  z(X) (\theta^{m-1} a_0(X) + ... + a_{m-1}(X) + \beta) (\theta^{m-1} s_0(X) + ... + s_{m-1}(X) + \gamma)
                 let right: poly::Ast<_, _, _> = poly::Ast::from(self.product_coset)
-                    * (permuted.compressed_input_coset + beta)
-                    * (permuted.compressed_table_coset + gamma);
+                    * (self.compressed_input_coset + beta)
+                    * (self.compressed_table_coset + gamma);
 
                 Some((left - right) * active_rows.clone())
             })
@@ -456,29 +452,26 @@ impl<'a, C: CurveAffine, Ev: Copy + Send + Sync + 'a> Committed<C, Ev> {
             // fixed expression are the same.
             // l_0(X) * (a'(X) - s'(X)) = 0
             .chain(Some(
-                (poly::Ast::from(permuted.permuted_input_coset) - permuted.permuted_table_coset)
-                    * l0,
+                (poly::Ast::from(self.permuted_input_coset) - self.permuted_table_coset) * l0,
             ))
             // Check that each value in the permuted lookup input expression is either
             // equal to the value above it, or the value at the same index in the
             // permuted table expression.
             // (1 - (l_last + l_blind)) * (a′(X) − s′(X))⋅(a′(X) − a′(\omega^{-1} X)) = 0
             .chain(Some(
-                (poly::Ast::<_, C::Scalar, _>::from(permuted.permuted_input_coset)
-                    - permuted.permuted_table_coset)
-                    * (poly::Ast::from(permuted.permuted_input_coset)
-                        - permuted
-                            .permuted_input_coset
-                            .with_rotation(Rotation::prev()))
+                (poly::Ast::<_, C::Scalar, _>::from(self.permuted_input_coset)
+                    - self.permuted_table_coset)
+                    * (poly::Ast::from(self.permuted_input_coset)
+                        - self.permuted_input_coset.with_rotation(Rotation::prev()))
                     * active_rows,
             ));
 
         (
             Constructed {
-                permuted_input_poly: permuted.permuted_input_poly,
-                permuted_input_blind: permuted.permuted_input_blind,
-                permuted_table_poly: permuted.permuted_table_poly,
-                permuted_table_blind: permuted.permuted_table_blind,
+                permuted_input_poly: self.permuted_input_poly,
+                permuted_input_blind: self.permuted_input_blind,
+                permuted_table_poly: self.permuted_table_poly,
+                permuted_table_blind: self.permuted_table_blind,
                 product_poly: self.product_poly,
                 product_blind: self.product_blind,
             },
@@ -566,97 +559,107 @@ impl<C: CurveAffine> Evaluated<C> {
     }
 }
 
-type ExpressionPair<F> = (Polynomial<F, LagrangeCoeff>, Polynomial<F, LagrangeCoeff>);
-
-/// Given a vector of input values A and a vector of table values S,
-/// this method permutes A and S to produce A' and S', such that:
-/// - like values in A' are vertically adjacent to each other; and
-/// - the first row in a sequence of like values in A' is the row
-///   that has the corresponding value in S'.
+/// Given the sorted values A' of the input and S of the table, this method permutes S
+/// to produce S', such that the first row in a sequence of like values in A' is the row
+/// that has the corresponding value in S'.
 ///
-/// This method returns (A', S') if no errors are encountered.
-fn permute_expression_pair<C: CurveAffine, R: RngCore>(
-    pk: &ProvingKey<C>,
-    params: &Params<C>,
-    domain: &EvaluationDomain<C::Scalar>,
-    mut rng: R,
-    input_expression: &Polynomial<C::Scalar, LagrangeCoeff>,
-    table_expression: &Polynomial<C::Scalar, LagrangeCoeff>,
-) -> Result<ExpressionPair<C::Scalar>, Error> {
-    let blinding_factors = pk.vk.cs.blinding_factors();
-    let usable_rows = params.n as usize - (blinding_factors + 1);
+/// S' takes the place of A', and S is overwritten. Values of the table that the input does
+/// not use up fill the other rows, in ascending order from the last row to the first.
+///
+/// This method returns an error if a value of the input is not in the table.
+fn permute_table<F: Ord + Copy>(input: &mut [F], table: &mut [F]) -> Result<(), Error> {
+    assert_eq!(input.len(), table.len());
 
-    let mut permuted_input_expression: Vec<C::Scalar> = input_expression.to_vec();
-    permuted_input_expression.truncate(usable_rows);
+    // Take one of each distinct input value out of the table.
+    let mut leftover = 0;
+    let mut row = 0;
+    for i in 0..table.len() {
+        let value = table[i];
+        if row < input.len() && input[row] == value {
+            while row < input.len() && input[row] == value {
+                row += 1;
+            }
+        } else {
+            table[leftover] = value;
+            leftover += 1;
+        }
+    }
+    if row < input.len() {
+        return Err(Error::ConstraintSystemFailure);
+    }
 
-    // Sort input lookup expression values
-    permuted_input_expression.sort();
+    // A first occurrence stays where it is, as that is its value in S' as well. Going
+    // backwards, the row above is still the one of A'.
+    let mut leftover = table[..leftover].iter();
+    for row in (1..input.len()).rev() {
+        if input[row] == input[row - 1] {
+            input[row] = *leftover.next().expect("as many as there are repeated rows");
+        }
+    }
+    assert!(leftover.next().is_none());
+    Ok(())
+}
 
-    // A BTreeMap of each unique element in the table expression and its count
-    let mut leftover_table_map: BTreeMap<C::Scalar, u32> = table_expression
-        .iter()
-        .take(usable_rows)
-        .fold(BTreeMap::new(), |mut acc, coeff| {
-            *acc.entry(*coeff).or_insert(0) += 1;
-            acc
-        });
-    let mut permuted_table_coeffs = vec![C::Scalar::ZERO; usable_rows];
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
 
-    let mut repeated_input_rows = permuted_input_expression
-        .iter()
-        .zip(permuted_table_coeffs.iter_mut())
-        .enumerate()
-        .filter_map(|(row, (input_value, table_value))| {
-            // If this is the first occurrence of `input_value` in the input expression
-            if row == 0 || *input_value != permuted_input_expression[row - 1] {
-                *table_value = *input_value;
-                // Remove one instance of input_value from leftover_table_map
-                if let Some(count) = leftover_table_map.get_mut(input_value) {
-                    assert!(*count > 0);
-                    *count -= 1;
-                    None
-                } else {
-                    // Return error if input_value not found
-                    Some(Err(Error::ConstraintSystemFailure))
-                }
-            // If input value is repeated
+    use rand_core::{OsRng, RngCore};
+
+    use super::permute_table;
+
+    /// What `zcash/halo2` does, with a count of each value of the table.
+    fn permute_with_map(input: &[u32], table: &[u32]) -> Option<Vec<u32>> {
+        let mut leftover = BTreeMap::new();
+        for value in table {
+            *leftover.entry(*value).or_insert(0) += 1;
+        }
+        let mut permuted = vec![0; input.len()];
+        let mut repeated = vec![];
+        for (row, value) in input.iter().enumerate() {
+            if row == 0 || *value != input[row - 1] {
+                permuted[row] = *value;
+                *leftover.get_mut(value)? -= 1;
             } else {
-                Some(Ok(row))
+                repeated.push(row);
             }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // Populate permuted table at unfilled rows with leftover table elements
-    for (coeff, count) in leftover_table_map.iter() {
-        for _ in 0..*count {
-            permuted_table_coeffs[repeated_input_rows.pop().unwrap()] = *coeff;
         }
-    }
-    assert!(repeated_input_rows.is_empty());
-
-    permuted_input_expression
-        .extend((0..(blinding_factors + 1)).map(|_| C::Scalar::random(&mut rng)));
-    permuted_table_coeffs.extend((0..(blinding_factors + 1)).map(|_| C::Scalar::random(&mut rng)));
-    assert_eq!(permuted_input_expression.len(), params.n as usize);
-    assert_eq!(permuted_table_coeffs.len(), params.n as usize);
-
-    #[cfg(feature = "sanity-checks")]
-    {
-        let mut last = None;
-        for (a, b) in permuted_input_expression
-            .iter()
-            .zip(permuted_table_coeffs.iter())
-            .take(usable_rows)
-        {
-            if *a != *b {
-                assert_eq!(*a, last.unwrap());
+        for (value, count) in leftover {
+            for _ in 0..count {
+                permuted[repeated.pop().unwrap()] = value;
             }
-            last = Some(*a);
         }
+        Some(permuted)
     }
 
-    Ok((
-        domain.lagrange_from_vec(permuted_input_expression),
-        domain.lagrange_from_vec(permuted_table_coeffs),
-    ))
+    #[test]
+    fn permuted_tables_match_the_map() {
+        let (mut permuted, mut missing) = (0, 0);
+        for round in 0..2000 {
+            let len = 1 + round % 40;
+            let values = |below: u32| -> Vec<u32> {
+                let mut values: Vec<_> = (0..len).map(|_| OsRng.next_u32() % below).collect();
+                values.sort_unstable();
+                values
+            };
+            let mut table = values(1 + round as u32 % 23);
+            let mut input = values(table.len() as u32);
+            if round % 4 != 0 {
+                for value in &mut input {
+                    *value = table[*value as usize];
+                }
+            }
+            let expected = permute_with_map(&input, &table);
+            let result = permute_table(&mut input, &mut table);
+            assert_eq!(result.is_ok(), expected.is_some());
+            match expected {
+                Some(expected) => {
+                    assert_eq!(input, expected);
+                    permuted += 1;
+                }
+                None => missing += 1,
+            }
+        }
+        assert!(permuted > 1000 && missing > 100);
+    }
 }

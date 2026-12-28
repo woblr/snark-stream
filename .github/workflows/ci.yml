@@ -131,7 +131,10 @@ jobs:
           capped() { sudo systemd-run --scope -q -p MemoryMax=$limit -p MemorySwapMax=0 -- "$@"; }
           rc=0; capped "$bin" ram 16 params || rc=$?
           test "$rc" -eq 137
-          { $bin ram 16 params; capped "$bin" disk 16 params "$dir"; } | tee out.txt
-          test "$(grep -c 'verify=OK' out.txt)" -eq 2
-          test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 1
+          for circuit in chain lookup; do
+            $bin ram 16 params "$dir" $circuit
+            capped "$bin" disk 16 params "$dir" $circuit
+          done | tee out.txt
+          test "$(grep -c 'verify=OK' out.txt)" -eq 4
+          test "$(sed 's/.*proof=//' out.txt | sort -u | wc -l)" -eq 2
           test -z "$(ls -A "$dir")"
