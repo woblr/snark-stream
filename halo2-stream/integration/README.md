@@ -212,15 +212,19 @@ well, and the extended domain is only ever handled one coset of the base domain 
   and an inverse FFT of size `2^k` gives `r_i = sum_j c_i^j h_j` for the pieces `h_j` of
   the quotient. Inverting that small Vandermonde matrix gives the pieces, a chunk at a time.
 
-Openings go through the same `Column`s.
+Openings go through the same `Column`s: the polynomials opened at one set of points are
+combined at a time, with the results on disk until the next step needs them. The grand
+products of lookups and copy constraints read their columns `2^14` rows at a time, and the
+table of a lookup is permuted by sorting it in place, not with a map of its values.
 
 `Params::read_to_disk(reader, dir)` is `Params::read` with the generators in scratch files
 (`poly/commitment/generators.rs`). A commitment fills its Pippenger buckets from `2^14` of
 them at a time; the opening does the same for its first round, after which half as many
 are left, in RAM. A verifier can use such parameters too.
 
-Still in RAM: the witness while the circuit is synthesized, though now without room for a
-denominator per cell unless its column has fractions, and the polynomials being worked on.
+Still in RAM: the fixed columns, the cycles of the copy constraints, and the witness, each
+while the circuit is synthesized, though now without room for a denominator per cell unless
+its column has fractions; and one or two polynomials being worked on.
 
 Two checks that nothing changes: `plonk_api` proves its circuit (custom gates, copy
 constraints, lookup) with both kinds of key and compares the bytes, and with
@@ -239,4 +243,5 @@ cargo build --release -p halo2_proofs --example out-of-core
 target/release/examples/out-of-core params 18 /var/tmp/params   # minutes, but only once
 target/release/examples/out-of-core ram    18 /var/tmp/params
 target/release/examples/out-of-core disk   18 /var/tmp/params /var/tmp
+target/release/examples/out-of-core disk   18 /var/tmp/params /var/tmp lookup   # and a lookup
 ```
