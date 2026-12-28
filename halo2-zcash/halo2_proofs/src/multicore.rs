@@ -24,6 +24,14 @@ pub fn current_num_threads() -> usize {
     1
 }
 
+/// Sorts in place, without keeping equal values in order.
+pub(crate) fn sort_unstable<T: Ord + Send>(values: &mut [T]) {
+    #[cfg(feature = "multicore")]
+    maybe_rayon::slice::ParallelSliceMut::par_sort_unstable(values);
+    #[cfg(not(feature = "multicore"))]
+    values.sort_unstable();
+}
+
 #[cfg(not(feature = "multicore"))]
 pub trait IndexedParallelIterator: std::iter::Iterator {}
 

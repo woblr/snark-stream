@@ -35,6 +35,9 @@ pub use verifier::*;
 
 use std::io;
 
+/// How many rows of its columns a grand product reads at a time.
+const PRODUCT_ROWS: usize = 1 << 14;
+
 /// This is a verifying key which allows for the verification of proofs for a
 /// particular circuit.
 #[derive(Clone, Debug)]
@@ -154,6 +157,14 @@ impl<C: CurveAffine> ProvingKey<C> {
         poly: Polynomial<C::Scalar, B>,
     ) -> io::Result<poly::Column<'static, C::Scalar, B>> {
         poly::Column::store(poly, self.scratch.as_deref())
+    }
+
+    /// [`ProvingKey::store`] for a polynomial that is still needed.
+    fn store_copy<B: poly::Basis + 'static>(
+        &self,
+        poly: &Polynomial<C::Scalar, B>,
+    ) -> io::Result<poly::Column<'static, C::Scalar, B>> {
+        poly::Column::store_copy(poly, self.scratch.as_deref())
     }
 
     /// The evaluations of `poly` over the extended domain, kept in the same place.

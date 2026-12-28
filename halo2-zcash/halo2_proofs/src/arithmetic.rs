@@ -398,6 +398,16 @@ pub fn parallelize<T: Send, F: Fn(&mut [T], usize) + Send + Sync + Clone>(v: &mu
     });
 }
 
+/// Replaces each value with the product of `first` and all the values before it.
+pub(crate) fn running_product<F: Field>(values: &mut [F], first: F) {
+    let mut product = first;
+    for value in values {
+        let next = product * &*value;
+        *value = product;
+        product = next;
+    }
+}
+
 fn log2_floor(num: usize) -> u32 {
     assert!(num > 0);
 
