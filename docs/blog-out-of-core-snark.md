@@ -169,6 +169,11 @@ they piled up faster than the disk took them. RSS alone doesn't tell you what fi
 The proofs are still byte-for-byte those of stock Halo2. What remains grows with the
 circuit: the witness, while the circuit is assigning it.
 
+The same approach carries over to the original `zcash/halo2`, which has no trusted setup
+and a different quotient engine. Key generation and one proof of 2¹⁹ rows took 2182 MB
+there; with the polynomials and the IPA generators on disk they take 98 MB, and finish
+under a limit of 112 MB.
+
 ---
 
 *Code, the cgroup demo, and the Halo2 patch:

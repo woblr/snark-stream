@@ -21,7 +21,7 @@ on:
         default: "18"
       zcash_budget:
         description: Memory limit for the zcash/halo2 proof with its polynomials on disk
-        default: 96M
+        default: 64M
       zcash_circuit:
         description: The zcash/halo2 circuit, a chain of gates alone or with a lookup
         type: choice

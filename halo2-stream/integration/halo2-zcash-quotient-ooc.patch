@@ -26,10 +26,10 @@ index 0d87a21..644c10f 100644
  criterion = "0.3"
 diff --git a/halo2_proofs/examples/out-of-core.rs b/halo2_proofs/examples/out-of-core.rs
 new file mode 100644
-index 0000000..b272de8
+index 0000000..23eab05
 --- /dev/null
 +++ b/halo2_proofs/examples/out-of-core.rs
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,301 @@
 +//! snark-stream: key generation and one proof with the polynomials in RAM or on disk,
 +//! for comparing their peak RSS. The proofs are the same.
 +//!
@@ -260,7 +260,11 @@ index 0000000..b272de8
 +    };
 +    match args.get(5).map_or("chain", String::as_str) {
 +        "lookup" => run(ChainWithLookup(chain), "lookup", mode, k, params, dir),
-+        _ => run(chain, "chain", mode, k, params, dir),
++        "chain" => run(chain, "chain", mode, k, params, dir),
++        other => {
++            eprintln!("no circuit called {}: it is chain or lookup", other);
++            std::process::exit(2);
++        }
 +    }
 +}
 +

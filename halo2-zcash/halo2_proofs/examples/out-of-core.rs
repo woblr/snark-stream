@@ -228,7 +228,11 @@ fn main() {
     };
     match args.get(5).map_or("chain", String::as_str) {
         "lookup" => run(ChainWithLookup(chain), "lookup", mode, k, params, dir),
-        _ => run(chain, "chain", mode, k, params, dir),
+        "chain" => run(chain, "chain", mode, k, params, dir),
+        other => {
+            eprintln!("no circuit called {}: it is chain or lookup", other);
+            std::process::exit(2);
+        }
     }
 }
 
