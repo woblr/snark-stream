@@ -796,11 +796,22 @@ fn prove_circuit(k: u32, kind: &str) -> (bool, String) {
     (ok, fp)
 }
 
+/// The number at position `i`, or `default` if absent. A malformed one is an error: falling
+/// back to the default would run a different benchmark than the one asked for.
+fn num_arg<T: std::str::FromStr>(args: &[String], i: usize, default: T) -> T {
+    args.get(i).map_or(default, |s| {
+        s.parse().unwrap_or_else(|_| {
+            eprintln!("error: expected a number, got {s:?}");
+            std::process::exit(2)
+        })
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("gen") => {
-            let k: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(18);
+            let k: u32 = num_arg(&args, 2, 18);
             let dir = args.get(3).map_or("/var/tmp", String::as_str);
             gen(k, dir);
         }
@@ -814,7 +825,7 @@ fn main() {
             // quotient out-of-core (tiled, windowed, cosets in RAM) and asserts it
             // byte-identical to the in-core one, then the proof is verified.
             std::env::set_var("SS_CHECK_OOC_H", "1");
-            let k: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let k: u32 = num_arg(&args, 2, 10);
             // "mul" custom-gates-only; "shuffle"/"lookup" those args; anything else
             // the add/mul chain (MyCircuit) with copy constraints (permutation).
             let kind = args.get(3).map_or("perm", String::as_str);
@@ -828,7 +839,7 @@ fn main() {
             // asserts it byte-identical to the in-core one. SS_OOC_DIR sets the
             // scratch dir, SS_OOC_TILE the tile size.
             std::env::set_var("SS_CHECK_OOC_DISK", "1");
-            let k: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let k: u32 = num_arg(&args, 2, 10);
             let kind = args.get(3).map_or("perm", String::as_str);
             let ok = prove_circuit_check(k, kind);
             println!("provedisk k=2^{k}  verify={}", if ok { "OK" } else { "FAIL" });
@@ -836,7 +847,7 @@ fn main() {
         Some("provespill") => {
             // Prove the same circuit with the key in RAM and with all of it on disk
             // (SS_OOC_DIR): both must verify and be the same proof.
-            let k: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let k: u32 = num_arg(&args, 2, 10);
             let kind = args.get(3).map_or("perm", String::as_str);
             let resident = prove_circuit(k, kind);
             std::env::set_var("SS_SPILL_KEY", "1");
@@ -856,9 +867,9 @@ fn main() {
             //   qmem stock|disk <k> <cols> [tile]
             let mode = args.get(2).map_or("stock", String::as_str);
             let disk = mode == "disk";
-            let k: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(18);
-            let cols: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(64);
-            let tile: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1 << 13);
+            let k: u32 = num_arg(&args, 3, 18);
+            let cols: usize = num_arg(&args, 4, 64);
+            let tile: usize = num_arg(&args, 5, 1 << 13);
             let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
             std::env::set_var("SS_WIDE_COLS", cols.to_string());
 
@@ -910,7 +921,7 @@ fn main() {
             // in-core evaluate_h is skipped), so peak RSS reflects the out-of-core
             // quotient. Run two processes — with and without SS_OOC_REPLACE — and
             // compare peak RSS and the (identical) proof fingerprint.
-            let k: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(18);
+            let k: u32 = num_arg(&args, 2, 18);
             let kind = args.get(3).map_or("perm", String::as_str);
             let mode = if std::env::var("SS_OOC_REPLACE").is_ok() {
                 "disk "
@@ -930,7 +941,7 @@ fn main() {
             // Verify coeff_to_extended_ooc (disk output) == halo2's coeff_to_extended.
             use halo2_proofs::poly::EvaluationDomain;
             use halo2curves::ff::WithSmallOrderMulGroup;
-            let k: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let k: u32 = num_arg(&args, 2, 10);
             let dir = args.get(3).map_or("/var/tmp", String::as_str);
             let domain = EvaluationDomain::<Fr>::new(4, k); // quotient degree 3 -> ext_k = k+2
             let n = 1usize << k;
@@ -964,7 +975,7 @@ fn main() {
         Some("selftest") => {
             // Canonical halo2 flow, one process, no disk/streaming — isolates the
             // harness from the streaming patch.
-            let k: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);
+            let k: u32 = num_arg(&args, 2, 12);
             let mut rng = test_rng();
             let params = ParamsKZG::<Bn256>::setup(k, &mut rng);
             let circ = circuit(k);
