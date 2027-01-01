@@ -853,15 +853,14 @@ impl<F: Field + Ord> MockProver<F> {
 
             // Iterate over each column of the permutation
             self.permutation
-                .mapping
-                .iter()
+                .mapping()
                 .enumerate()
                 .flat_map(move |(column, values)| {
                     // Iterate over each row of the column to check that the cell's
                     // value is preserved by the mapping.
-                    values.iter().enumerate().filter_map(move |(row, cell)| {
+                    values.enumerate().filter_map(move |(row, cell)| {
                         let original_cell = original(column, row);
-                        let permuted_cell = original(cell.0 as usize, cell.1 as usize);
+                        let permuted_cell = original(cell.0, cell.1);
                         if original_cell == permuted_cell {
                             None
                         } else {
