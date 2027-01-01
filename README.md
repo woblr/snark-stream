@@ -216,20 +216,21 @@ generation and one proof of an add/multiply chain, in one process:
 
 | rows | upstream | now, in RAM | now, on disk | on disk, under a limit |
 |---|---|---|---|---|
-| 2^17 | 547 MB, 18 s | 340 MB, 20 s | 34 MB, 20 s | 40 MB: 21 s |
-| 2^18 | 1093 MB, 26 s | 668 MB, 35 s | 53 MB, 37 s | 64 MB: 43 s |
-| 2^19 | 2182 MB, 49 s | 1330 MB, 71 s | 98 MB, 79 s | 112 MB: 85 s |
+| 2^17 | 547 MB, 18 s | 335 MB, 12 s | 31 MB, 13 s | 40 MB: 13 s |
+| 2^18 | 1093 MB, 26 s | 665 MB, 21 s | 47 MB, 23 s | 56 MB: 25 s |
+| 2^19 | 2182 MB, 49 s | 1330 MB, 66 s | 84 MB, 76 s | 96 MB: 75 s |
 | 2^20 | not measured | 2554 MB, 89 s | 188 MB, 105 s | 208 MB: 108 s |
 
 Peak RSS and time of single runs on GitHub's Linux runners, whose speed varies: only times
 in the same row are from the same machine, and the upstream column is from an earlier run
 on others. Making the IPA parameters is not included. `Params::read_to_disk` leaves the
 generators on disk as well, for commitments to read a chunk at a time. With one more
-column that is looked up in a table, 2^19 rows take 1796 MB in RAM and 114 MB on disk.
+column that is looked up in a table, 2^19 rows take 1794 MB in RAM and 96 MB on disk.
 
-What still grows with the circuit is mostly key generation, which has the fixed columns
-and the copy constraints in RAM while the circuit fills them in. The proof itself peaks
-lower, at 77 MB for 2^19 rows of the chain and 84 MB with the lookup.
+What still grows with the circuit is key generation, which has the fixed columns and the
+copy constraints (8 bytes for each cell that can have one) in RAM while the circuit fills
+them in, and the proof, which has the witness there. For 2^19 rows of the chain they peak
+at 84 and 77 MB, and with the lookup at 96 and 84 MB.
 
 The proofs are identical, also for a circuit with custom gates, copy constraints and
 lookups, which the test suite proves both ways. The fork is vendored at `halo2-zcash/`;
