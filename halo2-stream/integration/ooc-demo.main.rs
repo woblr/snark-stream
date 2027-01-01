@@ -653,7 +653,7 @@ fn prove(mode: &str, dir: &str) {
         }
         _ => {
             eprintln!("mode must be stock|stream|disk");
-            return;
+            std::process::exit(2)
         }
     };
 
@@ -1014,6 +1014,9 @@ fn main() {
             >(&verifier_params, pk.get_vk(), &[vec![]], &mut vr);
             println!("selftest k=2^{k}  verify={}", if ok { "OK" } else { "FAIL" });
         }
-        _ => eprintln!("usage: gen <k> <dir> | prove <stock|stream|disk> <dir> | provespill <k> <circuit>"),
+        _ => {
+            eprintln!("usage: gen <k> <dir> | prove <stock|stream|disk> <dir> | provespill <k> <circuit>");
+            std::process::exit(2)
+        }
     }
 }
