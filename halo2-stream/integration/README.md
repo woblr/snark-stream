@@ -224,7 +224,9 @@ are left, in RAM. A verifier can use such parameters too.
 
 Still in RAM: the fixed columns, the cycles of the copy constraints, and the witness, each
 while the circuit is synthesized, though now without room for a denominator per cell unless
-its column has fractions; and one or two polynomials being worked on.
+its column has fractions; and one or two polynomials being worked on. The cycles take 8
+bytes a cell, as each cell is a `u32`, which allows up to `2^32` cells in the columns that
+can have copy constraints; key generation panics beyond that.
 
 Two checks that nothing changes: `plonk_api` proves its circuit (custom gates, copy
 constraints, lookup) with both kinds of key and compares the bytes, and with
