@@ -249,3 +249,46 @@ fn main() -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Args, String> {
+        let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+        parse_args(&args)
+    }
+
+    #[test]
+    fn absent_arguments_take_their_defaults() {
+        let args = parse("ooc").unwrap();
+        assert!(matches!(args.mode, Mode::Ooc));
+        assert_eq!((args.log_n, args.block), (20, 1 << 14));
+        assert_eq!(args.dir, Path::new("/var/tmp"));
+    }
+
+    #[test]
+    fn given_arguments_are_used() {
+        let args = parse("kzgooc 12 /data 512").unwrap();
+        assert!(matches!(args.mode, Mode::KzgOoc));
+        assert_eq!((args.log_n, args.block), (12, 512));
+        assert_eq!(args.dir, Path::new("/data"));
+    }
+
+    #[test]
+    fn malformed_arguments_are_rejected() {
+        for line in [
+            "",
+            "oc",
+            "ooc 2x",
+            "ooc 41",
+            "ooc -1",
+            "ooc 12 /data 0",
+            "ooc 12 /data many",
+            "incore 12 /data 512",
+            "ooc 12 /data 512 extra",
+        ] {
+            assert!(parse(line).is_err(), "accepted {line:?}");
+        }
+    }
+}
