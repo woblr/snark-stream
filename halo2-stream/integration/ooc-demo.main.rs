@@ -807,6 +807,17 @@ fn num_arg<T: std::str::FromStr>(args: &[String], i: usize, default: T) -> T {
     })
 }
 
+/// The circuit named at position `i`, or `perm` if absent.
+fn circuit_arg(args: &[String], i: usize) -> &str {
+    match args.get(i).map_or("perm", String::as_str) {
+        kind @ ("perm" | "mul" | "lookup" | "shuffle" | "multi") => kind,
+        other => {
+            eprintln!("error: unknown circuit {other:?}, expected perm|mul|lookup|shuffle|multi");
+            std::process::exit(2)
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -826,9 +837,9 @@ fn main() {
             // byte-identical to the in-core one, then the proof is verified.
             std::env::set_var("SS_CHECK_OOC_H", "1");
             let k: u32 = num_arg(&args, 2, 10);
-            // "mul" custom-gates-only; "shuffle"/"lookup" those args; anything else
-            // the add/mul chain (MyCircuit) with copy constraints (permutation).
-            let kind = args.get(3).map_or("perm", String::as_str);
+            // "mul" custom-gates-only; "shuffle"/"lookup" those args; "perm" the
+            // add/mul chain (MyCircuit) with copy constraints (permutation).
+            let kind = circuit_arg(&args, 3);
             let ok = prove_circuit_check(k, kind);
             println!("provecheck k=2^{k}  verify={}", if ok { "OK" } else { "FAIL" });
         }
@@ -840,7 +851,7 @@ fn main() {
             // scratch dir, SS_OOC_TILE the tile size.
             std::env::set_var("SS_CHECK_OOC_DISK", "1");
             let k: u32 = num_arg(&args, 2, 10);
-            let kind = args.get(3).map_or("perm", String::as_str);
+            let kind = circuit_arg(&args, 3);
             let ok = prove_circuit_check(k, kind);
             println!("provedisk k=2^{k}  verify={}", if ok { "OK" } else { "FAIL" });
         }
@@ -848,7 +859,7 @@ fn main() {
             // Prove the same circuit with the key in RAM and with all of it on disk
             // (SS_OOC_DIR): both must verify and be the same proof.
             let k: u32 = num_arg(&args, 2, 10);
-            let kind = args.get(3).map_or("perm", String::as_str);
+            let kind = circuit_arg(&args, 3);
             let resident = prove_circuit(k, kind);
             std::env::set_var("SS_SPILL_KEY", "1");
             let spilled = prove_circuit(k, kind);
@@ -922,7 +933,7 @@ fn main() {
             // quotient. Run two processes — with and without SS_OOC_REPLACE — and
             // compare peak RSS and the (identical) proof fingerprint.
             let k: u32 = num_arg(&args, 2, 18);
-            let kind = args.get(3).map_or("perm", String::as_str);
+            let kind = circuit_arg(&args, 3);
             let mode = if std::env::var("SS_OOC_REPLACE").is_ok() {
                 "disk "
             } else {
