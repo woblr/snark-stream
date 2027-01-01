@@ -53,6 +53,8 @@ jobs:
         with:
           workspaces: halo2-fork
       - run: cargo build --release --locked -p ooc-demo
+      - name: The integration copy of ooc-demo is current
+        run: cmp ooc-demo/src/main.rs ../halo2-stream/integration/ooc-demo.main.rs
       - name: Streaming the SRS and proving key leaves the proof unchanged
         run: |
           set -euo pipefail
