@@ -219,7 +219,7 @@ generation and one proof of an add/multiply chain, in one process:
 | 2^17 | 547 MB, 18 s | 335 MB, 12 s | 31 MB, 13 s | 40 MB: 13 s |
 | 2^18 | 1093 MB, 26 s | 665 MB, 21 s | 47 MB, 23 s | 56 MB: 25 s |
 | 2^19 | 2182 MB, 49 s | 1330 MB, 66 s | 84 MB, 76 s | 96 MB: 75 s |
-| 2^20 | not measured | 2554 MB, 89 s | 188 MB, 105 s | 208 MB: 108 s |
+| 2^20 | not measured | 2546 MB, 108 s | 180 MB, 122 s | 200 MB: 127 s |
 
 Peak RSS and time of single runs on GitHub's Linux runners, whose speed varies: only times
 in the same row are from the same machine, and the upstream column is from an earlier run
